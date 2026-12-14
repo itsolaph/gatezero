@@ -1,0 +1,87 @@
+# GateZero
+
+**Formally-verified, minimum-multiplicative-depth Boolean / XAG circuit synthesis subnet for FHE and MPC on Bittensor v11.**
+
+## Why GateZero Exists
+
+In Fully Homomorphic Encryption (**FHE** — TFHE-rs, Zama Concrete, BGV/BFV Boolean) and Multi-Party Computation (**MPC** — GMW / Garbled Circuits), linear gates (`XOR`, `NOT`) are nearly free, while every sequential `AND` gate increases **multiplicative depth (`AND_depth`)**, triggering costly bootstrapping or network communication rounds (100x–10,000x overhead).
+
+Minimizing multiplicative depth and multiplicative complexity (`AND_count`) over **XOR-And Graphs (XAGs)** is $\Sigma_2^P$/NP-hard — miners can apply arbitrary heuristics, prefix-tree transformations, Boyar–Peralta factoring, e-graph rewriting, or GPU-accelerated search. Yet verifying that a miner's circuit is bit-for-bit functionally identical to the reference specification across **all $2^n$ inputs** is **100% decidable in milliseconds on CPU** via SAT-based Combinational Equivalence Checking (CEC).
+
+## Incentive Mechanism & Anti-Gaming Design
+
+| Threat | GateZero Defense |
+| --- | --- |
+| **Fake / non-equivalent circuits** | Exact Tseitin-miter SAT proof via **PySAT CaDiCaL 195**. `UNSAT` proves equivalence over all $2^n$ inputs; `SAT` returns a concrete verified counterexample input vector `x*` and assigns weight `0.0`. |
+| **Validator clock-speed divergence (`vtrust` break)** | Verification enforces a **deterministic conflict budget** (`solver.conf_budget(...)` + `solve_limited()`) rather than a wall-clock timeout. Every validator reaches the bit-identical verdict regardless of CPU speed. |
+| **Sandbox DoS / untrusted code execution** | Miners submit **data-only** topological XAG JSON netlists (`MAX_GATES=4096`), validated in $O(|V|)$ before SAT. Validators never execute miner code. |
+| **Lookup-table / S-box memorization** | `affine_masked_core` wraps nonlinear primitives in random invertible $\mathbb{F}_2$ affine layers $G(x) = B \cdot F(Ax \oplus c) \oplus d$. Because invertible $\mathbb{F}_2$-linear maps use **0 AND gates**, optimal `(AND_depth, AND_count)` is strictly invariant while randomizing the truth table across $>2^{n^2 - 2}$ distinct instances. |
+| **Same-epoch solution sniffing** | Two-phase **Solution Commit-Reveal**: miners commit `blake2b(hotkey \|\| challenge_id \|\| nonce \|\| canonical_xag)` before revealing. |
+| **Sybil clones (wire relabeling, operand swaps, dead gates)** | Bottom-up canonical structural Merkle hashing (`structural_hash`) collapses relabeled, operand-swapped, XOR-negation-pushed, and dead-gate-padded clones to the exact same digest. **Earliest valid commit wins the structural class; all later clones score `0.0`.** |
+| **Baseline free-riding** | Validators run a deterministic structural-hashing baseline (`baseline_optimize`). Submissions failing to strictly improve on `(AND_depth, AND_count)` score `0.0` before touching SAT. |
+| **Validator weight-copying** | Native Bittensor v11 `CommitWeights` support + rotating multi-family challenges + empirical `Overlap_d` stale-weight decay audit. |
+
+## Quickstart (One-Command Verified Demo)
+
+Requires Python 3.11+ (tested on Python 3.12 with `bittensor==11.3.11` and `python-sat==1.9.dev27`).
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+
+# Run the full unit, CEC, anti-gaming, and Bittensor v11 http_auth test suite
+pytest -v
+
+# Run an 8-epoch verified demo (3 honest diverse miners + Sybil cloner + cheater + lazy baseline)
+gatezero demo --epochs 8 --html artifacts/gatezero_dashboard.html
+```
+
+## Bittensor v11 Native Networking & Testnet Deployment
+
+GateZero is built natively for **Bittensor v11** (which replaced legacy `Axon`/`Dendrite`/`Synapse` wrappers with standard HTTP services authenticated via `bittensor.http_auth` and advertised via `ServeAxon`):
+
+```bash
+# 1. Verify Bittensor Testnet connectivity & current subnet registration burn cost
+gatezero testnet-status --network test
+btcli -n test subnet create-cost
+
+# 2. Create wallets (owner, validator, miner)
+btcli wallet new-coldkey --wallet owner
+btcli wallet new-coldkey --wallet validator
+btcli wallet new-hotkey  --wallet validator --wallet-hotkey default
+btcli wallet new-coldkey --wallet miner
+btcli wallet new-hotkey  --wallet miner --wallet-hotkey default
+
+# 3. After funding owner with test TAO, create a Testnet subnet & register hotkeys
+btcli -n test subnet create   --wallet owner
+btcli -n test subnet register --netuid <NETUID> --wallet validator --wallet-hotkey default
+btcli -n test subnet register --netuid <NETUID> --wallet miner     --wallet-hotkey default
+
+# 4. Run a Bittensor v11 authenticated miner (advertises endpoint via ServeAxon)
+gatezero miner --network test --netuid <NETUID> --wallet-name miner --wallet-hotkey default \
+  --solver hybrid --external-ip <PUBLIC_IP> --port 8091 --serve-axon
+
+# 5. Run the validator (queries metagraph -> signed commit/reveal -> CaDiCaL CEC -> CommitWeights)
+gatezero validator --network test --netuid <NETUID> --wallet-name validator --wallet-hotkey default
+```
+
+## Architecture
+
+- `gatezero/circuit.py` — AIGER-style unsigned literal XAG IR, strict topological validation, $O(|V|)$ exact FHE `AND_depth` / `AND_count`, 64-way bit-parallel simulator, canonical structural hashing.
+- `gatezero/cec.py` — Tseitin CNF miter + PySAT `Cadical195` conflict-budgeted formal equivalence checker.
+- `gatezero/challenges.py` — Deterministic epoch challenge generator across 4 FHE/MPC families (`fhe_comparator_relu`, `gf2_multiplier`, `sbox_nonlinear`, `affine_masked_core`).
+- `gatezero/baseline.py` — Deterministic validator baseline optimizer.
+- `gatezero/incentive.py` — Solution commit-reveal, baseline domination guard, canonical structural Sybil zeroing, sharpened Pareto weights, and `Overlap_d` weight-copying decay audit.
+- `gatezero/solvers.py` — 3 distinct honest solvers (`AlgebraicTreeMiner`, `DistributiveFactorMiner`, `HybridPortfolioMiner`) + adversarial miners for verification.
+- `gatezero/network.py` — Bittensor v11 FastAPI miner server (`bittensor.http_auth.verify`, `InMemoryNonceStore`, `ServeAxon`) and signed validator client (`bittensor.http_auth.sign`, `CommitWeights`/`SetWeights`).
+- `gatezero/dashboard.py` — Self-contained HTML/SVG layered XAG depth visualizer & epoch audit report.
+
+## Honest Scope & Limitations
+
+- Target circuits for CP#2 are bounded combinational XAG blocks (`1..128` inputs, `<=4096` gates) sized so CaDiCaL 195 proves full $2^n$ equivalence in milliseconds on a standard CPU VPS. Sequential/stateful RTL circuits and multi-million-gate full-chip netlists are outside scope.
+- Testnet NetUID creation requires 1.0 test TAO from the Bittensor Testnet faucet/community channel. The `gatezero demo` and `pytest` suites verify the complete cryptographic auth, commit-reveal, SAT-CEC, and scoring loop locally without requiring faucet funds first.
+
+## Credits
+
+See [THIRD_PARTY.md](THIRD_PARTY.md) for full dependency and public-domain specification notices.

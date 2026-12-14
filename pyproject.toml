@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gatezero"
+version = "0.1.0"
+description = "Formally-verified, minimum-multiplicative-depth Boolean/XAG circuit synthesis subnet for FHE and MPC on Bittensor v11"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+dependencies = [
+    "bittensor>=11.0.0",
+    "python-sat>=1.8.dev13",
+    "pydantic>=2.7.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "numpy>=1.26.0",
+    "rich>=13.7.0",
+    "aiohttp>=3.10.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+gatezero = "gatezero.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["gatezero*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
