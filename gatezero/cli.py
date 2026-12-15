@@ -28,6 +28,7 @@ from gatezero.network import (
     advertise_miner_axon,
     create_miner_app,
     discover_miner_endpoints,
+    parse_local_endpoints,
     query_miners_commit_reveal,
     submit_weights_onchain,
 )
@@ -210,18 +211,38 @@ def cmd_validator(args: argparse.Namespace) -> int:
     """Run one or more live Bittensor v11 validator epochs (commit -> reveal -> CEC -> set weights)."""
     wallet = bt.Wallet(name=args.wallet_name, hotkey=args.wallet_hotkey, path=args.wallet_path)
     sub = bt.Subtensor(network=args.network)
+    local_eps = parse_local_endpoints(args.local_endpoints) if args.local_endpoints else None
+    round_receipts: list[dict] = []
 
     async def _run_once(epoch_idx: int) -> EpochReport:
         block, block_hash, miners = discover_miner_endpoints(
-            sub, args.netuid, exclude_hotkey=wallet.hotkey.ss58_address
+            sub,
+            args.netuid,
+            exclude_hotkey=wallet.hotkey.ss58_address,
+            local_endpoints=local_eps,
         )
         epoch = block // max(1, args.epoch_blocks)
         ch = generate_epoch_challenge(netuid=args.netuid, epoch=epoch + epoch_idx, block_hash=block_hash)
+        bm = ch.baseline_metrics
         console.print(
-            f"[cyan]Block {block}[/cyan] | Challenge {ch.challenge_id} ({ch.family}) | Active miners: {len(miners)}"
+            f"[cyan]Block {block}[/cyan] | Challenge {ch.challenge_id} ({ch.family}) | "
+            f"Baseline depth={bm.and_depth} and={bm.and_count} | Active miners: {len(miners)}"
         )
         subs = await query_miners_commit_reveal(wallet, ch, miners)
         rep = score_epoch(ch, subs)
+
+        table = Table(title=f"Live Validator Round {epoch_idx} | NetUID {args.netuid} | {ch.family}")
+        table.add_column("UID", style="cyan")
+        table.add_column("Solver")
+        table.add_column("Verdict")
+        table.add_column("Depth / AND", justify="right")
+        table.add_column("Weight", justify="right", style="bold")
+        for ev in rep.evaluations:
+            m_str = f"{ev.metrics.and_depth} / {ev.metrics.and_count}" if ev.metrics else "-"
+            table.add_row(str(ev.uid), ev.solver_name, ev.status, m_str, f"{ev.normalized_weight:.4f}")
+        console.print(table)
+
+        w_res = None
         if not args.dry_run and any(w > 0 for w in rep.weights_by_uid.values()):
             w_res = submit_weights_onchain(
                 sub,
@@ -233,10 +254,53 @@ def cmd_validator(args: argparse.Namespace) -> int:
             console.print(f"[bold green]On-chain weights result:[/bold green] {w_res}")
         else:
             console.print(f"[yellow]Dry-run / zero weights:[/yellow] {rep.weights_by_uid}")
+
+        round_receipts.append(
+            {
+                "network": args.network,
+                "netuid": args.netuid,
+                "block": block,
+                "block_hash": block_hash,
+                "challenge_id": ch.challenge_id,
+                "family": ch.family,
+                "baseline": bm.as_dict(),
+                "weights_by_uid": rep.weights_by_uid,
+                "evaluations": [
+                    {
+                        "uid": ev.uid,
+                        "hotkey": ev.hotkey,
+                        "solver": ev.solver_name,
+                        "status": ev.status,
+                        "metrics": ev.metrics.as_dict() if ev.metrics else None,
+                        "cec_status": ev.cec.status if ev.cec else None,
+                        "cec_ms": round(ev.cec.elapsed_ms, 2) if ev.cec else None,
+                        "weight": round(ev.normalized_weight, 6),
+                    }
+                    for ev in rep.evaluations
+                ],
+                "onchain_weights": (
+                    {
+                        "success": bool(w_res.success),
+                        "extrinsic_id": w_res.extrinsic_id,
+                        "block_hash": w_res.block_hash,
+                        "explorer_url": w_res.explorer_url,
+                        "message": w_res.message,
+                    }
+                    if w_res is not None
+                    else None
+                ),
+            }
+        )
         return rep
 
     for i in range(args.rounds):
         asyncio.run(_run_once(i))
+
+    if args.receipt_out:
+        out_p = Path(args.receipt_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(round_receipts, indent=2), encoding="utf-8")
+        console.print(f"[green]Validator receipt written to:[/green] {out_p.resolve()}")
     return 0
 
 
@@ -289,6 +353,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--rounds", type=int, default=1)
     p_val.add_argument("--dry-run", action="store_true")
     p_val.add_argument("--no-commit-reveal", action="store_true")
+    p_val.add_argument(
+        "--local-endpoints",
+        default="",
+        help="Optional uid=host:port CSV overrides bound to live on-chain metagraph hotkeys (e.g. 1=127.0.0.1:18091,2=127.0.0.1:18092)",
+    )
+    p_val.add_argument("--receipt-out", default="", help="Write structured JSON receipt of live validator rounds")
     p_val.set_defaults(func=cmd_validator)
 
     p_st = sub.add_parser("testnet-status", help="Read-only Bittensor Testnet status probe")

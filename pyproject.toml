@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gatezero"
-version = "0.1.0"
+version = "0.2.0"
 description = "Formally-verified, minimum-multiplicative-depth Boolean/XAG circuit synthesis subnet for FHE and MPC on Bittensor v11"
 readme = "README.md"
 license = {text = "MIT"}

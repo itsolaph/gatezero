@@ -63,18 +63,27 @@ gatezero miner --network test --netuid <NETUID> --wallet-name miner --wallet-hot
   --solver hybrid --external-ip <PUBLIC_IP> --port 8091 --serve-axon
 
 # 5. Run the validator (queries metagraph -> signed commit/reveal -> CaDiCaL CEC -> CommitWeights)
-gatezero validator --network test --netuid <NETUID> --wallet-name validator --wallet-hotkey default
+gatezero validator --network test --netuid <NETUID> --wallet-name validator --wallet-hotkey default \
+  --receipt-out artifacts/testnet_validator_receipt.json
+
+# Optional: validate locally hosted Testnet miners bound to their live on-chain metagraph hotkeys
+# without publishing a private server IP via ServeAxon:
+gatezero validator --network test --netuid <NETUID> --wallet-name validator --wallet-hotkey default \
+  --local-endpoints 1=127.0.0.1:18091,2=127.0.0.1:18092,3=127.0.0.1:18093 \
+  --receipt-out artifacts/testnet_validator_receipt.json
 ```
 
-## Architecture
+## Architecture & Mechanism Design
+
+See [docs/MECHANISM_DESIGN.md](docs/MECHANISM_DESIGN.md) for the formal proofs of $GL(n, \mathbb{F}_2)$ affine-mask invariance, canonical structural-hash Sybil zeroing, deterministic conflict-budget `vtrust` convergence, and sharpened Pareto frontier scoring.
 
 - `gatezero/circuit.py` — AIGER-style unsigned literal XAG IR, strict topological validation, $O(|V|)$ exact FHE `AND_depth` / `AND_count`, 64-way bit-parallel simulator, canonical structural hashing.
 - `gatezero/cec.py` — Tseitin CNF miter + PySAT `Cadical195` conflict-budgeted formal equivalence checker.
 - `gatezero/challenges.py` — Deterministic epoch challenge generator across 4 FHE/MPC families (`fhe_comparator_relu`, `gf2_multiplier`, `sbox_nonlinear`, `affine_masked_core`).
 - `gatezero/baseline.py` — Deterministic validator baseline optimizer.
 - `gatezero/incentive.py` — Solution commit-reveal, baseline domination guard, canonical structural Sybil zeroing, sharpened Pareto weights, and `Overlap_d` weight-copying decay audit.
-- `gatezero/solvers.py` — 3 distinct honest solvers (`AlgebraicTreeMiner`, `DistributiveFactorMiner`, `HybridPortfolioMiner`) + adversarial miners for verification.
-- `gatezero/network.py` — Bittensor v11 FastAPI miner server (`bittensor.http_auth.verify`, `InMemoryNonceStore`, `ServeAxon`) and signed validator client (`bittensor.http_auth.sign`, `CommitWeights`/`SetWeights`).
+- `gatezero/solvers.py` — 3 distinct honest solvers (`AlgebraicTreeMiner`: Huffman + prefix-tree; `DistributiveFactorMiner`: GF(2) factoring + Level-1 bilinear Karatsuba; `HybridPortfolioMiner`: affine-cut 4-var Davio resynthesis + Level-2 recursive Karatsuba + prefix-tree portfolio) + adversarial miners for verification.
+- `gatezero/network.py` — Bittensor v11 FastAPI miner server (`bittensor.http_auth.verify`, `InMemoryNonceStore`, `ServeAxon`) and signed validator client (`bittensor.http_auth.sign`, `CommitWeights`/`SetWeights`, `--local-endpoints`).
 - `gatezero/dashboard.py` — Self-contained HTML/SVG layered XAG depth visualizer & epoch audit report.
 
 ## Honest Scope & Limitations

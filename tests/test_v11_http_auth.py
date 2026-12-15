@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from gatezero.cec import check_equivalence
 from gatezero.challenges import generate_epoch_challenge
 from gatezero.incentive import MinerSubmission, compute_solution_commit, score_epoch
-from gatezero.network import create_miner_app
+from gatezero.network import create_miner_app, parse_local_endpoints
 from gatezero.protocol import ChallengePayload, CommitRequest, CommitResponse, RevealRequest, RevealResponse
 from gatezero.solvers import HybridPortfolioMiner
 
@@ -117,3 +117,9 @@ def test_v11_http_auth_commit_reveal_and_replay_protection():
         )
         assert rep.evaluations[0].status == "OK"
         assert rep.weights_by_uid[0] == 1.0
+
+
+def test_parse_local_endpoints():
+    parsed = parse_local_endpoints("1=127.0.0.1:18091, 2=http://127.0.0.1:18092/")
+    assert parsed == {1: "http://127.0.0.1:18091", 2: "http://127.0.0.1:18092"}
+    assert parse_local_endpoints("") == {}

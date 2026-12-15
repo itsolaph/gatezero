@@ -662,12 +662,30 @@ def pass_affine_cut_resynthesis(circuit: XAGCircuit) -> XAGCircuit:
         db = depth[lit_wire(g.b)]
         depth.append(max(da, db) + (1 if g.op == "AND" else 0))
 
-    # Any wire with depth == 0 (primary input or pure XOR linear combination) is a valid cut leaf!
+    # Depth-0 wires that directly feed an AND gate define the true nonlinear-layer affine boundary.
+    # Pure XOR combinations of those boundary wires propagate their union support instead of
+    # spawning phantom extra leaves that would push a 4-input masked S-box cone past size 4!
+    and_boundary_d0: set[int] = set()
+    for g in gates:
+        if g.op == "AND":
+            for op_lit in (g.a, g.b):
+                ow = lit_wire(op_lit)
+                if ow > 0 and depth[ow] == 0:
+                    and_boundary_d0.add(ow)
+
     leaf_support: list[frozenset[int] | None] = [frozenset()] + [frozenset([i + 1]) for i in range(n_in)]
     for g_idx, g in enumerate(gates):
         w = n_in + 1 + g_idx
         if depth[w] == 0:
-            leaf_support.append(frozenset([w]))
+            if w in and_boundary_d0:
+                leaf_support.append(frozenset([w]))
+            else:
+                sa = leaf_support[lit_wire(g.a)]
+                sb = leaf_support[lit_wire(g.b)]
+                if sa is not None and sb is not None and len(sa | sb) <= 4:
+                    leaf_support.append(sa | sb)
+                else:
+                    leaf_support.append(frozenset([w]))
         else:
             sa = leaf_support[lit_wire(g.a)]
             sb = leaf_support[lit_wire(g.b)]
@@ -746,6 +764,366 @@ def pass_affine_cut_resynthesis(circuit: XAGCircuit) -> XAGCircuit:
 
 
 # ---------------------------------------------------------------------------
+# Pass 6: General Bilinear Karatsuba Synthesis over Depth-0 Linear Wires
+#         (works on raw GF(2^m) multipliers AND inside GL(n, F_2) affine masks!)
+# ---------------------------------------------------------------------------
+def pass_karatsuba_bilinear(circuit: XAGCircuit, *, recursive_level2: bool = False) -> XAGCircuit:
+    """Detect bilinear product grids u_i & v_j over depth-0 linear wires and apply algebraic
+    Karatsuba identities over GF(2) at zero extra AND depth:
+
+      Level 1 (pairwise off-diagonal Karatsuba):
+        (u_i & v_j) ^ (u_j & v_i)  ==  ((u_i ^ u_j) & (v_i ^ v_j)) ^ (u_i & v_i) ^ (u_j & v_j)
+        Cuts m^2 ANDs -> m(m+1)/2 ANDs (m=4: 16->10, m=5: 25->15, m=6: 36->21).
+
+      Level 2 (recursive 4-term Karatsuba merge when recursive_level2=True):
+        Whenever two off-diagonal pairs P(a,d) and P(b,c) ALWAYS co-occur in the same XOR sums
+        and the 4 supporting Level-1 terms K(a,b), K(c,d), K(a,c), K(b,d) are materialized:
+        P(a,d) ^ P(b,c) == (u_a^u_b^u_c^u_d)&(v_a^v_b^v_c^v_d)
+                           ^ K(a,b) ^ K(c,d) ^ K(a,c) ^ K(b,d) ^ D_a ^ D_b ^ D_c ^ D_d
+        Cuts m=4: 16->9 (-43.8%), m=5: 25->14 (-44.0%), m=6: 36->18 (-50.0%) at AND_depth=1!
+
+    Operates purely on depth-0 linear boundary wires so it penetrates GL(n, F_2) affine masks,
+    and verifies formal equivalence via CaDiCaL before accepting.
+    """
+    base = baseline_optimize(circuit)
+    n_in = base.num_inputs
+    gates = base.gates
+
+    # 1. Compute exact AND depth of every wire
+    depth: list[int] = [0] * (n_in + 1)
+    for g in gates:
+        da = depth[lit_wire(g.a)]
+        db = depth[lit_wire(g.b)]
+        depth.append(max(da, db) + (1 if g.op == "AND" else 0))
+
+    # 2. Express every depth <= 1 wire as (const_bit, frozenset_of_d1_AND_wires, frozenset_of_d0_wires)
+    #    where d1_AND_wires are positive wire indices of depth-1 AND gates.
+    d1_and_ops: dict[int, tuple[int, int]] = {}  # wire w -> (lit_a, lit_b) with depth == 0
+    xor_d1_expr: dict[int, tuple[int, frozenset[int], frozenset[int]]] = {
+        0: (0, frozenset(), frozenset())
+    }
+    for i in range(n_in):
+        xor_d1_expr[i + 1] = (0, frozenset(), frozenset([2 * (i + 1)]))
+
+    def get_d1_expr(lit: int) -> tuple[int, frozenset[int], frozenset[int]]:
+        w = lit_wire(lit)
+        c, a_set, l_set = xor_d1_expr[w]
+        return (c ^ (lit & 1)), a_set, l_set
+
+    for g_idx, g in enumerate(gates):
+        w = n_in + 1 + g_idx
+        if depth[w] == 0:
+            # Keep depth-0 linear wire atomic as a leaf literal so affine input masks stay intact!
+            xor_d1_expr[w] = (0, frozenset(), frozenset([2 * w]))
+        elif depth[w] == 1:
+            if g.op == "AND":
+                d1_and_ops[w] = (g.a, g.b)
+                xor_d1_expr[w] = (0, frozenset([w]), frozenset())
+            else:
+                ca, aa, la = get_d1_expr(g.a)
+                cb, ab, lb = get_d1_expr(g.b)
+                xor_d1_expr[w] = (ca ^ cb, aa ^ ab, la ^ lb)
+
+    if len(d1_and_ops) < 4:
+        return base
+
+    # 3. Collect all boundary "sink" XOR wires where depth-1 XOR sums leave the depth-1 layer:
+    #    either as primary outputs of depth 1, or as operands of depth >= 2 gates!
+    #    (Never include bare depth-1 AND gates as sinks — they are built directly as AND leaves.)
+    sink_wires: set[int] = set()
+    for o in base.outputs:
+        ow = lit_wire(o)
+        if depth[ow] == 1 and ow not in d1_and_ops:
+            sink_wires.add(ow)
+    for g_idx, g in enumerate(gates):
+        w = n_in + 1 + g_idx
+        if depth[w] >= 2:
+            for op_lit in (g.a, g.b):
+                ow = lit_wire(op_lit)
+                if depth[ow] == 1 and ow not in d1_and_ops:
+                    sink_wires.add(ow)
+
+    if not sink_wires:
+        return base
+
+    # Signature of each depth-1 AND gate: exact frozenset of sink wires whose XOR sum contains it
+    and_sinks: dict[int, set[int]] = {w: set() for w in d1_and_ops}
+    for sw in sink_wires:
+        _, a_set, _ = xor_d1_expr[sw]
+        for aw in a_set:
+            if aw in and_sinks:
+                and_sinks[aw].add(sw)
+    and_sig: dict[int, frozenset[int]] = {w: frozenset(s) for w, s in and_sinks.items() if s}
+
+    # Index depth-1 AND gates by unordered pair of depth-0 operands
+    pair_to_and: dict[tuple[int, int], int] = {}
+    for w, (la, lb) in d1_and_ops.items():
+        if w in and_sig:
+            key = (la, lb) if la <= lb else (lb, la)
+            pair_to_and[key] = w
+
+    def lookup_and(la: int, lb: int) -> int | None:
+        return pair_to_and.get((la, lb) if la <= lb else (lb, la))
+
+    # 4. Discover symmetric bilinear grids U x V with exact diagonal bijection pi: U <-> V
+    #    where for every i != j, off-diagonals (u_i, v_j) and (u_j, v_i) have IDENTICAL sink signatures!
+    #    This cleanly separates true diagonals (kept anchors) from off-diagonals (replaced by Karatsuba)
+    #    even when multiple off-diagonal pairs land in the same sink bucket (e.g. degree m-1) or
+    #    when inputs/outputs are scrambled by random GL(n, F_2) affine masks!
+    adj: dict[int, set[int]] = {}
+    for la, lb in pair_to_and:
+        adj.setdefault(la, set()).add(lb)
+        adj.setdefault(lb, set()).add(la)
+
+    # Extract connected bipartite components (U, V) of the depth-1 AND operand graph
+    visited_nodes: set[int] = set()
+    l1_pairs: list[tuple[int, int, int, int, int, int, int, int, frozenset[int]]] = []
+    diag_pair_to_l1: dict[tuple[int, int], int] = {}
+    diag_uv: dict[int, tuple[int, int]] = {}
+
+    for start in sorted(adj):
+        if start in visited_nodes:
+            continue
+        color: dict[int, int] = {start: 0}
+        queue = [start]
+        is_bip = True
+        while queue:
+            u = queue.pop(0)
+            for nb in sorted(adj[u]):
+                if nb not in color:
+                    color[nb] = 1 - color[u]
+                    queue.append(nb)
+                elif color[nb] == color[u]:
+                    is_bip = False
+        visited_nodes.update(color.keys())
+        if not is_bip:
+            continue
+        u_nodes = sorted(x for x, c in color.items() if c == 0)
+        v_nodes = sorted(x for x, c in color.items() if c == 1)
+        m = len(u_nodes)
+        if m < 2 or len(v_nodes) != m or m > 12:
+            continue
+        # Require complete m x m bipartite product grid
+        if not all(lookup_and(u, v) is not None for u in u_nodes for v in v_nodes):
+            continue
+
+        # Backtracking search for symmetric diagonal bijection pi: u_nodes[k] -> v_nodes[perm[k]]
+        # Constraint: for all a < b, and_sig[(u_a, v_b)] == and_sig[(u_b, v_a)]
+        chosen_v: list[int] = []
+        used_v: set[int] = set()
+        solution_v: list[int] | None = None
+
+        def _backtrack(idx: int) -> bool:
+            nonlocal solution_v
+            if idx == m:
+                solution_v = list(chosen_v)
+                return True
+            u_cur = u_nodes[idx]
+            for v_cand in v_nodes:
+                if v_cand in used_v:
+                    continue
+                ok = True
+                for prev_i in range(idx):
+                    u_prev = u_nodes[prev_i]
+                    v_prev = chosen_v[prev_i]
+                    w_ab = lookup_and(u_prev, v_cand)
+                    w_ba = lookup_and(u_cur, v_prev)
+                    if w_ab is None or w_ba is None or and_sig[w_ab] != and_sig[w_ba]:
+                        ok = False
+                        break
+                if ok:
+                    chosen_v.append(v_cand)
+                    used_v.add(v_cand)
+                    if _backtrack(idx + 1):
+                        return True
+                    used_v.remove(v_cand)
+                    chosen_v.pop()
+            return False
+
+        if not _backtrack(0) or solution_v is None:
+            continue
+
+        # Register diagonals and all C(m, 2) symmetric off-diagonal Level-1 Karatsuba pairs!
+        diags = [lookup_and(u_nodes[k], solution_v[k]) for k in range(m)]
+        assert all(d is not None for d in diags)
+        diag_list: list[int] = [int(d) for d in diags]  # type: ignore[arg-type]
+        for k in range(m):
+            diag_uv[diag_list[k]] = (u_nodes[k], solution_v[k])
+
+        for i in range(m):
+            for j in range(i + 1, m):
+                u1, v1, d1 = u_nodes[i], solution_v[i], diag_list[i]
+                u2, v2, d2 = u_nodes[j], solution_v[j], diag_list[j]
+                w1 = lookup_and(u1, v2)
+                w2 = lookup_and(u2, v1)
+                assert w1 is not None and w2 is not None
+                sig = and_sig[w1]
+                if d1 > d2:
+                    u1, u2, v1, v2, d1, d2 = u2, u1, v2, v1, d2, d1
+                pair_idx = len(l1_pairs)
+                l1_pairs.append((w1, w2, u1, u2, v1, v2, d1, d2, sig))
+                diag_pair_to_l1[(d1, d2)] = pair_idx
+
+    if not l1_pairs:
+        return base
+
+    # 5. Optional Level-2 Recursive Karatsuba merge:
+    #    Find two Level-1 pairs idx1=(d_a, d_d) and idx2=(d_b, d_c) in the SAME sink signature
+    #    (so P(a,d) ^ P(b,c) ALWAYS co-occur!) whose 4 distinct diagonals {d_a, d_b, d_c, d_d}
+    #    have ALL 4 supporting L1 pairs (a,b), (c,d), (a,c), (b,d) still materialized!
+    l2_merges: list[tuple[int, int, tuple[int, int, int, int], tuple[int, int, int, int]]] = []
+    # Track which L1 pairs are eliminated (replaced by an L2 quad-AND) vs pinned as support
+    eliminated_l1: set[int] = set()
+    pinned_support_l1: set[int] = set()
+
+    if recursive_level2 and len(l1_pairs) >= 6:
+        l1_by_sig: dict[frozenset[int], list[int]] = {}
+        for idx, rec in enumerate(l1_pairs):
+            l1_by_sig.setdefault(rec[8], []).append(idx)
+
+        for sig, idxs in sorted(l1_by_sig.items(), key=lambda kv: (-len(kv[1]), sorted(kv[0]))):
+            if len(idxs) < 2:
+                continue
+            for p_i in range(len(idxs)):
+                i1 = idxs[p_i]
+                if i1 in eliminated_l1 or i1 in pinned_support_l1:
+                    continue
+                da, dd = l1_pairs[i1][6], l1_pairs[i1][7]
+                for p_j in range(p_i + 1, len(idxs)):
+                    i2 = idxs[p_j]
+                    if i2 in eliminated_l1 or i2 in pinned_support_l1:
+                        continue
+                    db, dc = l1_pairs[i2][6], l1_pairs[i2][7]
+                    if len({da, db, dc, dd}) != 4:
+                        continue
+                    # Check consistent U/V orientation across all 4 diagonals
+                    ua, va = diag_uv[da]
+                    ub, vb = diag_uv[db]
+                    uc, vc = diag_uv[dc]
+                    ud, vd = diag_uv[dd]
+                    # Verify that the 4 off-diagonal pairs (a,b), (c,d), (a,c), (b,d) exist in l1_pairs
+                    # AND are NOT eliminated!
+                    def _l1_key(x: int, y: int) -> int | None:
+                        return diag_pair_to_l1.get((x, y) if x < y else (y, x))
+
+                    s_ab = _l1_key(da, db)
+                    s_cd = _l1_key(dc, dd)
+                    s_ac = _l1_key(da, dc)
+                    s_bd = _l1_key(db, dd)
+                    supports = (s_ab, s_cd, s_ac, s_bd)
+                    if all(s is not None and s not in eliminated_l1 for s in supports):
+                        # Verify alignment of (u, v) on each involved L1 pair (avoid swapped polarity)
+                        valid_orient = True
+                        for (x, y), (ux, vx, uy, vy) in (
+                            ((da, dd), (ua, va, ud, vd)),
+                            ((db, dc), (ub, vb, uc, vc)),
+                            ((da, db), (ua, va, ub, vb)),
+                            ((dc, dd), (uc, vc, ud, vd)),
+                            ((da, dc), (ua, va, uc, vc)),
+                            ((db, dd), (ub, vb, ud, vd)),
+                        ):
+                            w_xy = lookup_and(ux, vy)
+                            w_yx = lookup_and(uy, vx)
+                            l1_rec = l1_pairs[_l1_key(x, y)]  # type: ignore[index]
+                            if {w_xy, w_yx} != {l1_rec[0], l1_rec[1]}:
+                                valid_orient = False
+                                break
+                        if valid_orient:
+                            sup_tuple = (s_ab, s_cd, s_ac, s_bd)  # type: ignore[assignment]
+                            l2_merges.append((i1, i2, (da, db, dc, dd), sup_tuple))
+                            eliminated_l1.add(i1)
+                            eliminated_l1.add(i2)
+                            pinned_support_l1.update(sup_tuple)  # type: ignore[arg-type]
+                            break
+
+    # 6. Rebuild circuit applying all Level-1 and Level-2 Karatsuba substitutions at sink wires!
+    b = XAGBuilder(num_inputs=n_in, strash=True)
+    wire_map: dict[int, int] = {0: 0}
+    for i in range(n_in):
+        wire_map[i + 1] = b.inp(i)
+
+    def remap(lit: int) -> int:
+        w = lit_wire(lit)
+        if w not in wire_map:
+            build_w(w)
+        v = wire_map[w]
+        return (v ^ 1) if lit_is_neg(lit) else v
+
+    # Pre-build depth-0 linear wires first so Karatsuba ANDs can reference them directly
+    for g_idx, g in enumerate(gates):
+        w = n_in + 1 + g_idx
+        if depth[w] == 0:
+            wire_map[w] = b.xor2(remap(g.a), remap(g.b))
+
+    # Materialize kept Level-1 Karatsuba AND gates: K(i) = (u1 ^ u2) & (v1 ^ v2)
+    l1_k_lit: dict[int, int] = {}
+    for idx, (_, _, u1, u2, v1, v2, _d1, _d2, _) in enumerate(l1_pairs):
+        if idx not in eliminated_l1:
+            l1_k_lit[idx] = b.and2(b.xor2(remap(u1), remap(u2)), b.xor2(remap(v1), remap(v2)))
+
+    # Materialize Level-2 quad Karatsuba AND gates: Q = (ua^ub^uc^ud) & (va^vb^vc^vd)
+    l2_q_lit: list[int] = []
+    for _i1, _i2, (da, db, dc, dd), _sup in l2_merges:
+        ua, va = diag_uv[da]
+        ub, vb = diag_uv[db]
+        uc, vc = diag_uv[dc]
+        ud, vd = diag_uv[dd]
+        su = b.xor_many([remap(ua), remap(ub), remap(uc), remap(ud)])
+        sv = b.xor_many([remap(va), remap(vb), remap(vc), remap(vd)])
+        l2_q_lit.append(b.and2(su, sv))
+
+    def build_sink(sw: int) -> int:
+        c_bit, a_set, l_set = xor_d1_expr[sw]
+        rem_ands = set(a_set)
+        terms: list[int] = [1] if c_bit else []
+        for l_lit in sorted(l_set):
+            terms.append(remap(l_lit))
+
+        # Apply Level-2 merges first
+        for m_idx, (i1, i2, (da, db, dc, dd), (s_ab, s_cd, s_ac, s_bd)) in enumerate(l2_merges):
+            w1a, w1b = l1_pairs[i1][0], l1_pairs[i1][1]
+            w2a, w2b = l1_pairs[i2][0], l1_pairs[i2][1]
+            if w1a in rem_ands and w1b in rem_ands and w2a in rem_ands and w2b in rem_ands:
+                rem_ands.difference_update((w1a, w1b, w2a, w2b))
+                terms.append(l2_q_lit[m_idx])
+                terms.extend([l1_k_lit[s_ab], l1_k_lit[s_cd], l1_k_lit[s_ac], l1_k_lit[s_bd]])
+                terms.extend([remap(2 * da), remap(2 * db), remap(2 * dc), remap(2 * dd)])
+
+        # Apply remaining Level-1 Karatsuba pairs
+        for idx, (w1, w2, _u1, _u2, _v1, _v2, d1, d2, _) in enumerate(l1_pairs):
+            if idx in eliminated_l1:
+                continue
+            if w1 in rem_ands and w2 in rem_ands:
+                rem_ands.remove(w1)
+                rem_ands.remove(w2)
+                terms.append(l1_k_lit[idx])
+                terms.append(remap(2 * d1))
+                terms.append(remap(2 * d2))
+
+        # Keep any unmerged depth-1 ANDs (e.g. diagonal terms themselves)
+        for aw in sorted(rem_ands):
+            terms.append(remap(2 * aw))
+
+        return b.xor_many(terms)
+
+    def build_w(w: int) -> None:
+        if w in wire_map:
+            return
+        if w in sink_wires:
+            wire_map[w] = build_sink(w)
+            return
+        g = gates[w - n_in - 1]
+        ma, mb = remap(g.a), remap(g.b)
+        wire_map[w] = b.and2(ma, mb) if g.op == "AND" else b.xor2(ma, mb)
+
+    new_outs = [remap(o) for o in base.outputs]
+    cand = b.build(new_outs, prune=True)
+    if check_equivalence(base, cand).is_equivalent and _is_better(cand, base):
+        return cand
+    return base
+
+
+# ---------------------------------------------------------------------------
 # Concrete Miner Strategies
 # ---------------------------------------------------------------------------
 class BaseMinerSolver:
@@ -756,7 +1134,7 @@ class BaseMinerSolver:
 
 
 class AlgebraicTreeMiner(BaseMinerSolver):
-    """Miner 1: Fast associative AND-tree depth balancing + XOR cancellation."""
+    """Miner 1: Fast associative AND-tree depth balancing + XOR cancellation + prefix collapse."""
 
     name = "algebraic_tree_miner"
 
@@ -771,17 +1149,20 @@ class AlgebraicTreeMiner(BaseMinerSolver):
 
 
 class DistributiveFactorMiner(BaseMinerSolver):
-    """Miner 2: GF(2) distributive product factoring + balanced AND trees."""
+    """Miner 2: GF(2) distributive product factoring + Level-1 Karatsuba pair-sharing + balanced trees."""
 
     name = "distributive_factor_miner"
 
     def solve(self, circuit: XAGCircuit) -> XAGCircuit:
-        best = baseline_optimize(circuit)
+        base = baseline_optimize(circuit)
+        best = base
         for pipeline in (
             [pass_distributive_factoring, pass_balance_and_xor],
             [pass_balance_and_xor, pass_distributive_factoring, pass_balance_and_xor],
+            [lambda c: pass_karatsuba_bilinear(c, recursive_level2=False), pass_balance_and_xor],
+            [pass_balance_and_xor, lambda c: pass_karatsuba_bilinear(c, recursive_level2=False)],
         ):
-            cur = best
+            cur = base
             for fn in pipeline:
                 nxt = fn(cur)
                 if _is_better(nxt, cur):
@@ -792,7 +1173,7 @@ class DistributiveFactorMiner(BaseMinerSolver):
 
 
 class HybridPortfolioMiner(BaseMinerSolver):
-    """Miner 3: Full portfolio (prefix-tree + affine-cut 4-var resynthesis + distributive factoring)."""
+    """Miner 3: Full portfolio (prefix-tree + affine-cut 4-var resynthesis + recursive Karatsuba + factoring)."""
 
     name = "hybrid_resynth_miner"
 
@@ -825,6 +1206,16 @@ class HybridPortfolioMiner(BaseMinerSolver):
         c_d = pass_distributive_factoring(c_d)
         c_d = pass_balance_and_xor(c_d)
         candidates.append(c_d)
+
+        # Pipeline E: Recursive Level-2 Karatsuba bilinear synthesis -> depth balance
+        c_e = pass_karatsuba_bilinear(base, recursive_level2=True)
+        c_e = pass_balance_and_xor(c_e)
+        candidates.append(c_e)
+
+        # Pipeline F: Depth balance first -> Level-2 Karatsuba (catches mixed GF2 + ripple cores)
+        c_f = pass_balance_and_xor(base)
+        c_f = pass_karatsuba_bilinear(c_f, recursive_level2=True)
+        candidates.append(c_f)
 
         # Pick best candidate that passes self-CEC!
         candidates.sort(key=lambda x: (evaluate_metrics(x).and_depth, evaluate_metrics(x).and_count, evaluate_metrics(x).live_gates))

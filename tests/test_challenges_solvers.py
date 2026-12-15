@@ -5,7 +5,12 @@ import random
 from gatezero.cec import check_equivalence
 from gatezero.challenges import ALL_FAMILIES, generate_epoch_challenge, wrap_with_invertible_affine_masks
 from gatezero.circuit import evaluate_metrics, simulate_single
-from gatezero.solvers import AlgebraicTreeMiner, DistributiveFactorMiner, HybridPortfolioMiner
+from gatezero.solvers import (
+    AlgebraicTreeMiner,
+    DistributiveFactorMiner,
+    HybridPortfolioMiner,
+    pass_karatsuba_bilinear,
+)
 
 
 def test_all_four_families_generated_deterministically():
@@ -55,3 +60,41 @@ def test_hybrid_portfolio_miner_beats_baseline_and_passes_formal_cec_all_familie
             best_m.and_depth == base_m.and_depth and best_m.and_count < base_m.and_count
         )
         assert improved, f"Hybrid miner failed to beat baseline on {fam}: base={base_m}, got={best_m}"
+
+
+def test_karatsuba_bilinear_cuts_gf2_multiplier_ands_and_passes_cec():
+    """Verify Level-1 and Level-2 Karatsuba cut GF(2^m) AND gates dramatically and stay UNSAT-equivalent."""
+    for epoch in range(20, 26):
+        ch = generate_epoch_challenge(netuid=3, epoch=epoch, block_hash=f"0xkarat{epoch}", family="gf2_multiplier")
+        base_m = ch.baseline_metrics
+
+        k1 = pass_karatsuba_bilinear(ch.reference_circuit, recursive_level2=False)
+        k2 = pass_karatsuba_bilinear(ch.reference_circuit, recursive_level2=True)
+        assert check_equivalence(ch.reference_circuit, k1).is_equivalent
+        assert check_equivalence(ch.reference_circuit, k2).is_equivalent
+
+        m1 = evaluate_metrics(k1)
+        m2 = evaluate_metrics(k2)
+        # Level-1 Karatsuba must slash AND_count by at least 25% on GF(2^m) multipliers
+        assert m1.and_count <= int(base_m.and_count * 0.75), f"L1 weak: base={base_m}, k1={m1}"
+        # Level-2 recursive Karatsuba must be strictly <= Level-1 AND_count and same or lower depth
+        assert m2.and_count <= m1.and_count
+        assert m2.and_depth <= base_m.and_depth
+
+        # Also verify Karatsuba penetrates random invertible GL(n, F_2) affine masking!
+        masked = wrap_with_invertible_affine_masks(ch.reference_circuit, random.Random(500 + epoch))
+        masked_base = evaluate_metrics(masked)
+        masked_k2 = pass_karatsuba_bilinear(masked, recursive_level2=True)
+        assert check_equivalence(masked, masked_k2).is_equivalent
+        assert evaluate_metrics(masked_k2).and_count < masked_base.and_count
+
+
+def test_solver_hierarchy_separates_miners_on_gf2():
+    """Verify HybridPortfolioMiner strictly improves AND_count vs AlgebraicTreeMiner on GF(2^m)."""
+    ch = generate_epoch_challenge(netuid=5, epoch=1, block_hash="0xsep", family="gf2_multiplier")
+    m_alg = evaluate_metrics(AlgebraicTreeMiner().solve(ch.reference_circuit))
+    m_dis = evaluate_metrics(DistributiveFactorMiner().solve(ch.reference_circuit))
+    m_hyb = evaluate_metrics(HybridPortfolioMiner().solve(ch.reference_circuit))
+    assert m_dis.and_count < m_alg.and_count
+    assert m_hyb.and_count <= m_dis.and_count
+    assert m_hyb.and_depth <= m_alg.and_depth

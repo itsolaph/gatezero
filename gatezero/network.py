@@ -165,17 +165,47 @@ class MinerEndpoint:
     base_url: str
 
 
+def parse_local_endpoints(spec: str) -> dict[int, str]:
+    """Parse '1=127.0.0.1:18091,2=http://127.0.0.1:18092' into {uid: base_url}.
+
+    Allows running real on-chain Testnet validators against locally hosted Bittensor-v11-signed
+    miners (matching their live on-chain metagraph UIDs and hotkeys) without advertising a host IP
+    via ServeAxon.
+    """
+    out: dict[int, str] = {}
+    if not spec.strip():
+        return out
+    for raw_item in spec.split(","):
+        item = raw_item.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(f"invalid local endpoint mapping {item!r}; expected uid=host:port")
+        uid_s, addr = item.split("=", 1)
+        uid = int(uid_s.strip())
+        addr = addr.strip().rstrip("/")
+        if not addr.startswith(("http://", "https://")):
+            addr = f"http://{addr}"
+        out[uid] = addr
+    return out
+
+
 def discover_miner_endpoints(
     subtensor: bt.Subtensor,
     netuid: int,
     exclude_hotkey: str | None = None,
+    local_endpoints: dict[int, str] | None = None,
 ) -> tuple[int, str, list[MinerEndpoint]]:
     """Read live Metagraph on Subtensor and return (block, block_hash, active miner HTTP URLs)."""
     mg = subtensor.subnets.metagraph(netuid)
     binfo = subtensor.block_info()
+    overrides = local_endpoints or {}
     endpoints: list[MinerEndpoint] = []
     for n in mg.neurons:
         if exclude_hotkey and n.hotkey == exclude_hotkey:
+            continue
+        if n.uid in overrides:
+            endpoints.append(MinerEndpoint(uid=n.uid, hotkey=n.hotkey, base_url=overrides[n.uid]))
             continue
         if n.axon and ":" in n.axon:
             ip, port_s = n.axon.rsplit(":", 1)
