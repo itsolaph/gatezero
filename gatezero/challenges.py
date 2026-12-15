@@ -5,8 +5,8 @@ Families (all seeded deterministically from netuid + epoch + chain block hash):
                             (linear AND_depth = O(k), optimal prefix-tree AND_depth = O(log k)).
   2. gf2_multiplier       : Schoolbook finite-field GF(2^m) polynomial multipliers mod irreducible
                             poly (high AND_count = m^2, Karatsuba/distributive factoring cuts ANDs).
-  3. sbox_nonlinear       : Cryptographic nonlinear layers (PRESENT / PRINCE / Keccak-chi / ASCON)
-                            expressed in naive unfactored ANF (high AND_depth & AND_count).
+  3. sbox_nonlinear       : Cryptographic nonlinear layers (PRESENT / PRINCE / GIFT / SKINNY +
+                            Keccak-chi) expressed in naive unfactored ANF (high AND_depth & AND_count).
   4. affine_masked_core   : Wraps any nonlinear core F(x) with random invertible linear maps
                             A, B in GL(n, F_2): G(x) = B * F(A*x ^ c) ^ d.
                             Because invertible F_2-linear transforms use ZERO AND gates, G(x) has
@@ -206,19 +206,37 @@ def _build_sbox_nonlinear(rng: random.Random) -> tuple[XAGCircuit, str]:
     return circ, f"FHE SPN nonlinear layer ({name1} + {name2} + chi-mix) in unfactored ANF"
 
 
-def _random_invertible_gf2_matrix(n: int, rng: random.Random, ops: int | None = None) -> list[list[int]]:
-    """Generate a guaranteed-invertible n x n matrix in GL(n, F_2) via random row operations."""
-    mat = [[1 if i == j else 0 for j in range(n)] for i in range(n)]
-    n_ops = ops if ops is not None else (3 * n)
-    for _ in range(n_ops):
-        r1 = rng.randrange(n)
-        r2 = rng.randrange(n)
-        if r1 != r2:
-            for c in range(n):
-                mat[r1][c] ^= mat[r2][c]
-    # Random row permutation (still invertible)
-    rng.shuffle(mat)
-    return mat
+def _is_full_rank_gf2(rows: list[int], n: int) -> bool:
+    """Check whether an n x n binary matrix (stored as n bitmask rows) is invertible over GF(2)."""
+    basis = list(rows)
+    for col in range(n):
+        pivot = -1
+        bit = 1 << col
+        for r in range(col, n):
+            if basis[r] & bit:
+                pivot = r
+                break
+        if pivot < 0:
+            return False
+        if pivot != col:
+            basis[col], basis[pivot] = basis[pivot], basis[col]
+        p_row = basis[col]
+        for r in range(col + 1, n):
+            if basis[r] & bit:
+                basis[r] ^= p_row
+    return True
+
+
+def _random_invertible_gf2_matrix(n: int, rng: random.Random) -> list[list[int]]:
+    """Sample a uniformly random invertible n x n matrix from GL(n, F_2).
+
+    Acceptance probability prod_{k=1..n}(1 - 2^-k) > 0.2887 for all n >= 1 (~3.5 draws expected).
+    """
+    mask = (1 << n) - 1
+    while True:
+        row_masks = [rng.getrandbits(n) & mask for _ in range(n)]
+        if _is_full_rank_gf2(row_masks, n):
+            return [[(rm >> c) & 1 for c in range(n)] for rm in row_masks]
 
 
 def _apply_affine_layer(
@@ -246,9 +264,9 @@ def wrap_with_invertible_affine_masks(core: XAGCircuit, rng: random.Random) -> X
     """
     n_in = core.num_inputs
     n_out = len(core.outputs)
-    a_mat = _random_invertible_gf2_matrix(n_in, rng, ops=max(12, 2 * n_in))
+    a_mat = _random_invertible_gf2_matrix(n_in, rng)
     c_bias = [rng.randint(0, 1) for _ in range(n_in)]
-    b_mat = _random_invertible_gf2_matrix(n_out, rng, ops=max(8, 2 * n_out))
+    b_mat = _random_invertible_gf2_matrix(n_out, rng)
     d_bias = [rng.randint(0, 1) for _ in range(n_out)]
 
     b = XAGBuilder(num_inputs=n_in, strash=False)
@@ -295,7 +313,8 @@ def generate_epoch_challenge(
 ) -> EpochChallenge:
     """Deterministically build the epoch's FHE/MPC circuit challenge + validator baseline."""
     rng, seed_hex = _epoch_rng(netuid, epoch, block_hash)
-    chosen_family: ChallengeFamily = family or ALL_FAMILIES[epoch % len(ALL_FAMILIES)]
+    # Seeded pseudo-random family selection prevents periodic Overlap_4 resonance
+    chosen_family: ChallengeFamily = family or rng.choice(ALL_FAMILIES)
 
     if chosen_family == "fhe_comparator_relu":
         ref, desc = _build_fhe_comparator_relu(rng)

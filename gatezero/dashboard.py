@@ -133,14 +133,17 @@ def generate_html_report(
             else:
                 svg_block = f"<div class='svg-wrap'>{svg_ref}</div>"
 
-        best_summary = (
-            f"Best verified: <strong>AND_depth {bm.and_depth} &rarr; {best_ev.metrics.and_depth}</strong> "
-            f"(−{bm.and_depth - best_ev.metrics.and_depth}), "
-            f"<strong>AND_gates {bm.and_count} &rarr; {best_ev.metrics.and_count}</strong> "
-            f"(−{bm.and_count - best_ev.metrics.and_count})"
-            if best_ev and best_ev.metrics
-            else "No submission beat baseline"
-        )
+        if best_ev and best_ev.metrics:
+            d_delta = best_ev.metrics.and_depth - bm.and_depth
+            a_delta = best_ev.metrics.and_count - bm.and_count
+            best_summary = (
+                f"Best verified: <strong>AND_depth {bm.and_depth} &rarr; {best_ev.metrics.and_depth}</strong> "
+                f"({d_delta:+d}), "
+                f"<strong>AND_gates {bm.and_count} &rarr; {best_ev.metrics.and_count}</strong> "
+                f"({a_delta:+d})"
+            )
+        else:
+            best_summary = "No submission beat baseline"
 
         epoch_cards.append(
             f"""<section class="card">

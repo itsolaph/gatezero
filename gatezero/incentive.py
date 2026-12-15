@@ -87,6 +87,10 @@ class EpochReport:
 
 
 def _strictly_beats_baseline(m: CircuitMetrics, base: CircuitMetrics) -> bool:
+    # Hard anti-bloat cap: disallow trading 1-2 depth for unbounded FHE bootstrap blowup
+    max_allowed_and = max(3 * base.and_count, base.and_count + 32)
+    if m.and_count > max_allowed_and:
+        return False
     if m.and_depth < base.and_depth:
         return True
     if m.and_depth == base.and_depth and m.and_count < base.and_count:
@@ -116,13 +120,36 @@ def score_epoch(
     base = challenge.baseline_metrics
     evals: list[MinerEvaluation] = []
 
-    # Sort deterministically by (commit_order, hotkey) so earliest valid commit wins ties
-    ordered = sorted(submissions, key=lambda s: (s.commit_order, s.hotkey))
+    # Sort deterministically by (commit_order, seeded_hotkey_hash) so earliest valid commit wins
+    # ties without permanent bias toward lexicographically small SS58 addresses.
+    def _tie_key(s: MinerSubmission) -> tuple[int, str]:
+        h = hashlib.blake2b(f"{challenge.seed_hex}|{s.hotkey}".encode("utf-8"), digest_size=8).hexdigest()
+        return (s.commit_order, h)
 
+    ordered = sorted(submissions, key=_tie_key)
+
+    seen_uids: set[int] = set()
     seen_struct_owner: dict[str, int] = {}
     valid_indices: list[int] = []
 
     for sub in ordered:
+        if sub.uid in seen_uids:
+            evals.append(
+                MinerEvaluation(
+                    uid=sub.uid,
+                    hotkey=sub.hotkey,
+                    solver_name=sub.solver_name,
+                    status="INVALID_SCHEMA",
+                    raw_score=0.0,
+                    normalized_weight=0.0,
+                    metrics=None,
+                    struct_hash=None,
+                    cec=None,
+                    note=f"duplicate uid={sub.uid} submission ignored",
+                )
+            )
+            continue
+        seen_uids.add(sub.uid)
         if sub.circuit is None or sub.schema_error:
             evals.append(
                 MinerEvaluation(
@@ -266,21 +293,23 @@ def score_epoch(
         m = ev.metrics
         # Relative reduction over validator baseline (depth heavily weighted for FHE bootstrapping)
         depth_gain = max(0.0, (base.and_depth - m.and_depth) / max(1, base.and_depth))
-        # Penalize if AND_count ballooned while cutting depth
+        # Penalize if AND_count ballooned while cutting depth (unclamped up to -0.70 to block bloat)
         and_delta = (base.and_count - m.and_count) / max(1, base.and_count)
-        and_term = max(-0.25, and_delta)
+        and_term = max(-0.70, and_delta)
         is_pareto = not _is_pareto_dominated(m, valid_metrics)
         ev.pareto_optimal = is_pareto
         raw = max(0.0, depth_weight * depth_gain + and_weight * and_term + (pareto_bonus if is_pareto else 0.0))
         # Tiny deterministic bonus if strictly improved AND_count when depth_gain == 0
         if raw == 0.0 and and_delta > 0.0:
             raw = and_weight * and_delta
-        ev.raw_score = round(raw, 6)
+        ev.raw_score = raw
 
     # Sharpened power normalization: rewards frontier breakthroughs, avoids flat dilution
     powered = [(i, evals[i].raw_score ** sharpening_power) for i in valid_indices if evals[i].raw_score > 0.0]
     total_pow = sum(v for _, v in powered)
-    weights_by_uid: dict[int, float] = {ev.uid: 0.0 for ev in evals}
+    weights_by_uid: dict[int, float] = {}
+    for ev in evals:
+        weights_by_uid.setdefault(ev.uid, 0.0)
     if total_pow > 0.0:
         for i, val in powered:
             w = val / total_pow

@@ -33,21 +33,21 @@ For every epoch $e$ seeded deterministically from `(netuid, epoch, block_hash)`:
 
 1. **Data-Only Schema Gate ($O(|V|)$):** Miners return pure JSON topological XAG netlists (`MAX_GATES = 4096`, acyclic wire ordering). Validators never execute untrusted miner code.
 2. **Two-Phase Solution Commit-Reveal:** In Phase 1 (`/v1/commit`), miners commit `blake2b256("gatezero-commit-v1|" || hotkey || "|" || challenge_id || "|" || nonce || "|" || canonical_bytes(C))` before Phase 2 (`/v1/reveal`), blocking same-epoch mempool/network solution sniffing.
-3. **Strict Validator Baseline Guard:** Validators run a deterministic structural-hashing baseline `B(C_ref)`. Any submission failing `AND_depth < base_depth` or `(AND_depth == base_depth and AND_count < base_and)` is rejected (`NO_BASELINE_IMPROVEMENT`, weight `0.0`) before touching SAT.
-4. **Canonical Structural-Hash Sybil Zeroing:** Before SAT, each circuit is pruned, structurally hashed, XOR-negation-canonicalized, and bottom-up Merkle-hashed into `structural_hash(C)`. Wire relabeling, commutative operand swaps, XOR negation pushing, and dead decoy gates all collapse to the exact same digest. Only the **earliest valid commit** per structural class receives credit; every later Sybil clone scores **`0.0` (`SYBIL_STRUCTURAL_CLONE`)** without wasting validator SAT cycles.
+3. **Strict Validator Baseline & Anti-Bloat Guard:** Validators run a deterministic structural-hashing baseline `B(C_ref)`. Any submission failing `AND_depth < base_depth` or `(AND_depth == base_depth and AND_count < base_and)`, or exceeding the hard anti-bloat ceiling `max(3 * base_and, base_and + 32)`, is rejected (`NO_BASELINE_IMPROVEMENT`, weight `0.0`) before touching SAT.
+4. **Canonical Structural-Hash Sybil Zeroing:** Before SAT, each circuit is normalized via bitset-backed GF(2) linear-cone flattening + positive-polarity AND canonicalization (`structural_hash(C)`). Wire relabeling, commutative operand swaps, dead decoy gates, redundant XOR re-association/cancellation `(y ^ x) ^ x`, and complementary AND polarity rewrites `AND(a, !b) ^ a` all collapse to the exact same digest (without claiming universal NP-hard semantic equivalence). Only the **earliest arriving valid commit** per structural class receives credit; every later Sybil clone scores **`0.0` (`SYBIL_STRUCTURAL_CLONE`)** without wasting validator SAT cycles.
 5. **Formal SAT-CEC + Sharpened Pareto Frontier Scoring:**
    - Surviving unique candidates are checked via conflict-budgeted CaDiCaL 195 (`UNSAT` required; `SAT` yields concrete counterexample `x*` and weight `0.0`).
    - Quality score for verified miner $i$:
-     $$Q_i = \max\!\left(0,\; 0.70 \cdot \frac{d_{\text{base}} - d_i}{\max(1, d_{\text{base}})} + 0.30 \cdot \max\!\left(-0.25, \frac{a_{\text{base}} - a_i}{\max(1, a_{\text{base}})}\right) + 0.05 \cdot \mathbb{I}[\text{Pareto}(i)]\right)$$
+     $$Q_i = \max\!\left(0,\; 0.70 \cdot \frac{d_{\text{base}} - d_i}{\max(1, d_{\text{base}})} + 0.30 \cdot \max\!\left(-0.70, \frac{a_{\text{base}} - a_i}{\max(1, a_{\text{base}})}\right) + 0.05 \cdot \mathbb{I}[\text{Pareto}(i)]\right)$$
    - Normalized emission weights apply quadratic sharpening $w_i = Q_i^2 / \sum_j Q_j^2$, rewarding genuine Pareto frontier breakthroughs rather than flat dilution.
-   - Rotating multi-family epochs + native Bittensor v11 `CommitWeights` suppress weight-copying validators, audited empirically via lag-$d$ weight overlap $\text{Overlap}_d = \frac{1}{E-d}\sum_{e=d}^{E-1} \sum_i \min(w_{e,i}, w_{e-d,i})$.
+   - Seeded pseudo-random multi-family selection + native Bittensor v11 `CommitWeights` suppress weight-copying validators and eliminate periodic lag resonance, audited empirically via lag-$d$ weight overlap $\text{Overlap}_d = \frac{1}{E-d}\sum_{e=d}^{E-1} \sum_i \min(w_{e,i}, w_{e-d,i})$.
 
 ## 5. Native Bittensor v11 Architecture
 
 GateZero targets **Bittensor v11** natively (no deprecated `Synapse`, `Axon`, or `Dendrite` wrappers):
 
-- **Authenticated Transport:** Standard FastAPI HTTP endpoints (`/health`, `/v1/commit`, `/v1/reveal`) verified with `bittensor.http_auth.verify(..., expected_crypto_type=bt.CRYPTO_SR25519, require_receiver=True)` and replay-protected via `InMemoryNonceStore`.
-- **Metagraph Discovery:** Live discovery via `Subtensor.subnets.metagraph(netuid)` (`ServeAxon` endpoints on-chain, plus optional `--local-endpoints` mapping bound to live on-chain hotkeys for private testnet validation).
+- **Authenticated Transport:** Standard FastAPI HTTP endpoints (`/health`, `/v1/commit`, `/v1/reveal`) verified with `bittensor.http_auth.verify(..., expected_crypto_type=bt.CRYPTO_SR25519, require_receiver=True)`, bounded 1 MiB streaming body/response caps, offloaded solver threads (`asyncio.to_thread` + semaphore), per-caller commit cache isolation, and replay protection via `InMemoryNonceStore`.
+- **Metagraph Discovery:** Live discovery via `Subtensor.subnets.metagraph(netuid)` (`ServeAxon` endpoints validated to globally routable IPs with redirects disabled to block SSRF, plus optional `--local-endpoints` mapping bound to live on-chain hotkeys for private testnet validation).
 - **On-Chain Weights:** Submits normalized weights through `bt.CommitWeights` (default for commit-reveal subnets) with `--no-commit-reveal` fallback to `bt.SetWeights`, recording structured verification receipts via `--receipt-out`.
 
 ## 6. Reference Solver Differentiation
@@ -64,15 +64,15 @@ Measured on CPU (`Python 3.12`, `bittensor==11.3.11`, `python-sat==1.9.dev27` Ca
 
 | Epoch | Family | Baseline (`D / AND`) | `AlgebraicTree` (`D / AND`, w) | `Distributive` (`D / AND`, w) | `HybridPortfolio` (`D / AND`, w) | Best Reduction | CaDiCaL CEC |
 | --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
-| 0 | `fhe_comparator_relu` | `9 / 24` | `4 / 30` (`0.573`) | `9 / 24` (`0.000`) | `4 / 31` (`0.427`) | **−55.6% depth** | `0.9–1.4 ms` |
-| 1 | `gf2_multiplier` ($m=4$) | `4 / 19` | `3 / 19` (`0.142`) | `3 / 13` (`0.337`) | `3 / 12` (`0.521`) | **−25% depth, −36.8% AND** | `4.5–7.9 ms` |
-| 2 | `sbox_nonlinear` | `3 / 22` | `3 / 22` (`0.000`) | `3 / 21` (`0.080`) | `2 / 27` (`0.920`) | **−33.3% depth** | `4.5–5.6 ms` |
-| 3 | `affine_masked_core` ($GF(2^4)$) | `4 / 19` | `3 / 19` (`0.142`) | `3 / 13` (`0.337`) | `3 / 12` (`0.521`) | **−25% depth, −36.8% AND** | `8.2–11.3 ms` |
-| 4 | `fhe_comparator_relu` | `8 / 21` | `4 / 33` (`0.308`) | `8 / 21` (`0.000`) | `3 / 28` (`0.692`) | **−62.5% depth** | `0.9–1.5 ms` |
-| 5 | `gf2_multiplier` ($m=6$) | `4 / 39` | `3 / 39` (`0.124`) | `3 / 24` (`0.341`) | `3 / 21` (`0.535`) | **−25% depth, −46.2% AND** | `39.8–154.0 ms` |
-| 7 | `affine_masked_core` (S-box) | `3 / 22` | `3 / 22` (`0.000`) | `3 / 20` (`0.121`) | `2 / 34` (`0.879`) | **−33.3% depth** | `13.8–19.4 ms` |
-| 9 | `gf2_multiplier` ($m=5$) | `4 / 28` | `3 / 28` (`0.134`) | `3 / 18` (`0.349`) | `3 / 17` (`0.516`) | **−25% depth, −39.3% AND** | `15.3–28.3 ms` |
-| 11 | `affine_masked_core` (S-box) | `3 / 19` | `3 / 19` (`0.000`) | `3 / 19` (`0.000`) | `2 / 27` (`1.000`) | **−33.3% depth** | `12.1 ms` |
+| 0 | `affine_masked_core` ($GF(2^6)$) | `4 / 39` | `3 / 39` (`0.124`) | `3 / 24` (`0.341`) | `3 / 21` (`0.535`) | **−25% depth, −46.2% AND** | `224–273 ms` |
+| 1 | `gf2_multiplier` ($m=6$) | `4 / 39` | `3 / 39` (`0.124`) | `3 / 24` (`0.341`) | `3 / 21` (`0.535`) | **−25% depth, −46.2% AND** | `46.4–289.6 ms` |
+| 2 | `affine_masked_core` (S-box) | `3 / 22` | `3 / 22` (`0.000`) | `3 / 22` (`0.000`) | `2 / 44` (`1.000`) | **−33.3% depth** | `13.7 ms` |
+| 3 | `fhe_comparator_relu` (6-bit) | `7 / 18` | `3 / 26` (`0.390`) | `7 / 18` (`0.000`) | `3 / 25` (`0.610`) | **−57.1% depth** | `0.8–1.0 ms` |
+| 4 | `sbox_nonlinear` | `3 / 24` | `3 / 24` (`0.000`) | `3 / 22` (`0.128`) | `2 / 31` (`0.872`) | **−33.3% depth** | `3.8–4.5 ms` |
+| 5 | `fhe_comparator_relu` (7-bit) | `8 / 21` | `4 / 33` (`0.175`) | `8 / 21` (`0.000`) | `3 / 28` (`0.825`) | **−62.5% depth** | `1.1–1.2 ms` |
+| 7 | `fhe_comparator_relu` (8-bit) | `9 / 24` | `4 / 30` (`0.410`) | `9 / 24` (`0.000`) | `4 / 29` (`0.590`) | **−55.6% depth** | `0.9–1.2 ms` |
+| 9 | `affine_masked_core` (6-bit comp) | `7 / 18` | `4 / 31` (`0.083`) | `7 / 18` (`0.000`) | `3 / 27` (`0.917`) | **−57.1% depth** | `114.7–115.9 ms` |
+| 10 | `affine_masked_core` ($GF(2^5)$) | `4 / 28` | `3 / 28` (`0.134`) | `3 / 18` (`0.349`) | `3 / 17` (`0.516`) | **−25% depth, −39.3% AND** | `37.2–79.1 ms` |
 
-Notice Epochs 1 and 3: wrapping the $GF(2^4)$ multiplier inside fresh invertible $GL(8, \mathbb{F}_2)$ affine layers yields the **exact same** `(3 / 19 -> 3 / 13 -> 3 / 12)` solver separation and `(0.142, 0.337, 0.521)` weights, empirically confirming the Affine-Mask Invariance Theorem while neutralizing truth-table memorization.
+Notice Epochs 0 and 1: wrapping the $GF(2^6)$ multiplier inside uniform random full-rank $GL(12, \mathbb{F}_2)$ affine layers yields the **exact same** `(3 / 39 -> 3 / 24 -> 3 / 21)` solver separation and `(0.124, 0.341, 0.535)` weights, empirically confirming the Affine-Mask Invariance Theorem while neutralizing truth-table memorization.
 

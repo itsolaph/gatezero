@@ -123,3 +123,70 @@ def test_parse_local_endpoints():
     parsed = parse_local_endpoints("1=127.0.0.1:18091, 2=http://127.0.0.1:18092/")
     assert parsed == {1: "http://127.0.0.1:18091", 2: "http://127.0.0.1:18092"}
     assert parse_local_endpoints("") == {}
+
+
+def test_network_security_ssrf_413_422_and_cache_isolation():
+    from gatezero.network import MAX_BODY_BYTES, _is_safe_public_axon
+
+    # 1. SSRF / private IP / IMDS / bad port guards
+    assert not _is_safe_public_axon("127.0.0.1", "8091")[0]
+    assert not _is_safe_public_axon("10.0.0.5", "8091")[0]
+    assert not _is_safe_public_axon("192.168.1.10", "8091")[0]
+    assert not _is_safe_public_axon("169.254.169.254", "80")[0]
+    assert not _is_safe_public_axon("::1", "8091")[0]
+    assert not _is_safe_public_axon("0.0.0.0", "8091")[0]
+    assert not _is_safe_public_axon("1.1.1.1", "70000")[0]
+    ok, url = _is_safe_public_axon("1.1.1.1", "8091")
+    assert ok and url == "http://1.1.1.1:8091"
+
+    # 2. 413 on oversized body + 422 on malformed JSON + per-caller cache isolation
+    with tempfile.TemporaryDirectory() as td:
+        w_v1 = _make_wallet(td, "v1")
+        w_v2 = _make_wallet(td, "v2")
+        w_min = _make_wallet(td, "min2")
+        app = create_miner_app(
+            w_min.hotkey.ss58_address,
+            HybridPortfolioMiner(),
+            allowed_validator_hotkeys={w_v1.hotkey.ss58_address, w_v2.hotkey.ss58_address},
+        )
+        client = TestClient(app)
+
+        # Oversized body -> 413 before auth
+        big = b"x" * (MAX_BODY_BYTES + 10)
+        r_big = client.post("/v1/commit", content=big, headers={"Content-Type": "application/json"})
+        assert r_big.status_code == 413
+
+        # Malformed JSON properly signed -> 422 (not 500)
+        bad_json = b'{"bad": true}'
+        hdr_bad = bt.http_auth.sign(
+            w_v1, method="POST", path="/v1/commit", body=bad_json, receiver_ss58=w_min.hotkey.ss58_address
+        )
+        hdr_bad["Content-Type"] = "application/json"
+        r_422 = client.post("/v1/commit", content=bad_json, headers=hdr_bad)
+        assert r_422.status_code == 422
+
+        # Cache isolation: v1 commits cid; v2 cannot reveal v1's cached cid!
+        ch = generate_epoch_challenge(netuid=1, epoch=0, block_hash="0xbeef", family="fhe_comparator_relu")
+        payload = ChallengePayload(
+            challenge_id=ch.challenge_id,
+            epoch=ch.epoch,
+            netuid=ch.netuid,
+            family=ch.family,
+            seed_hex=ch.seed_hex,
+            baseline_and_depth=ch.baseline_metrics.and_depth,
+            baseline_and_count=ch.baseline_metrics.and_count,
+            reference_circuit=ch.reference_circuit,
+        )
+        c_body = CommitRequest(challenge=payload).model_dump_json().encode("utf-8")
+        h_v1 = bt.http_auth.sign(
+            w_v1, method="POST", path="/v1/commit", body=c_body, receiver_ss58=w_min.hotkey.ss58_address
+        )
+        h_v1["Content-Type"] = "application/json"
+        assert client.post("/v1/commit", content=c_body, headers=h_v1).status_code == 200
+
+        r_body = RevealRequest(challenge_id=ch.challenge_id).model_dump_json().encode("utf-8")
+        h_v2 = bt.http_auth.sign(
+            w_v2, method="POST", path="/v1/reveal", body=r_body, receiver_ss58=w_min.hotkey.ss58_address
+        )
+        h_v2["Content-Type"] = "application/json"
+        assert client.post("/v1/reveal", content=r_body, headers=h_v2).status_code == 404

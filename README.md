@@ -17,9 +17,9 @@ Minimizing multiplicative depth and multiplicative complexity (`AND_count`) over
 | **Sandbox DoS / untrusted code execution** | Miners submit **data-only** topological XAG JSON netlists (`MAX_GATES=4096`), validated in $O(|V|)$ before SAT. Validators never execute miner code. |
 | **Lookup-table / S-box memorization** | `affine_masked_core` wraps nonlinear primitives in random invertible $\mathbb{F}_2$ affine layers $G(x) = B \cdot F(Ax \oplus c) \oplus d$. Because invertible $\mathbb{F}_2$-linear maps use **0 AND gates**, optimal `(AND_depth, AND_count)` is strictly invariant while randomizing the truth table across $>2^{n^2 - 2}$ distinct instances. |
 | **Same-epoch solution sniffing** | Two-phase **Solution Commit-Reveal**: miners commit `blake2b(hotkey \|\| challenge_id \|\| nonce \|\| canonical_xag)` before revealing. |
-| **Sybil clones (wire relabeling, operand swaps, dead gates)** | Bottom-up canonical structural Merkle hashing (`structural_hash`) collapses relabeled, operand-swapped, XOR-negation-pushed, and dead-gate-padded clones to the exact same digest. **Earliest valid commit wins the structural class; all later clones score `0.0`.** |
-| **Baseline free-riding** | Validators run a deterministic structural-hashing baseline (`baseline_optimize`). Submissions failing to strictly improve on `(AND_depth, AND_count)` score `0.0` before touching SAT. |
-| **Validator weight-copying** | Native Bittensor v11 `CommitWeights` support + rotating multi-family challenges + empirical `Overlap_d` stale-weight decay audit. |
+| **Sybil clones (wire relabeling, XOR padding, AND polarity flips)** | Bitset-backed GF(2) XOR-cone flattening + positive-polarity AND canonicalization (`structural_hash`) collapses wire relabeling, operand swaps, dead gates, redundant XOR chains `(y ^ x) ^ x`, and complementary AND rewrites `AND(a, !b) ^ a` to the exact same digest. **Earliest arriving valid commit wins the structural class; all later clones score `0.0`.** |
+| **Baseline free-riding & AND-count bloat** | Validators run a deterministic structural-hashing baseline (`baseline_optimize`). Submissions failing to strictly improve on `(AND_depth, AND_count)` or exceeding the hard $3\times$ AND-count anti-bloat cap score `0.0` before touching SAT. |
+| **Validator weight-copying** | Native Bittensor v11 `CommitWeights` support + seeded pseudo-random multi-family challenges + empirical `Overlap_d` stale-weight decay audit. |
 
 ## Quickstart (One-Command Verified Demo)
 
@@ -94,9 +94,10 @@ gatezero validator --network test --netuid <NETUID> --wallet-name validator --wa
   --receipt-out artifacts/testnet_validator_receipt.json
 ```
 
-## Architecture & Mechanism Design
+## Architecture, Mechanism Design & Go-To-Market
 
-See [docs/MECHANISM_DESIGN.md](docs/MECHANISM_DESIGN.md) for the formal proofs of $GL(n, \mathbb{F}_2)$ affine-mask invariance, canonical structural-hash Sybil zeroing, deterministic conflict-budget `vtrust` convergence, and sharpened Pareto frontier scoring.
+- **[docs/MECHANISM_DESIGN.md](docs/MECHANISM_DESIGN.md)** — Formal proofs of $GL(n, \mathbb{F}_2)$ affine-mask invariance, bitset-canonical structural-hash Sybil zeroing, deterministic conflict-budget `vtrust` convergence, sharpened Pareto frontier scoring, and 12-epoch benchmark.
+- **[docs/GTM_AND_ROADMAP.md](docs/GTM_AND_ROADMAP.md)** — Target FHE/MPC demand & business model, Bittensor & dTAO economic fit, scaling roadmap toward CP#3 and mainnet, and honest pilot hypotheses.
 
 - `gatezero/circuit.py` — AIGER-style unsigned literal XAG IR, strict topological validation, $O(|V|)$ exact FHE `AND_depth` / `AND_count`, 64-way bit-parallel simulator, canonical structural hashing.
 - `gatezero/cec.py` — Tseitin CNF miter + PySAT `Cadical195` conflict-budgeted formal equivalence checker.

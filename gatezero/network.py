@@ -7,18 +7,22 @@ services authenticated via `bittensor.http_auth` and advertised on-chain via `Se
 from __future__ import annotations
 
 import asyncio
-import json
+import hashlib
+import ipaddress
 import secrets
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Iterable
 
 import aiohttp
 import bittensor as bt
 from fastapi import FastAPI, HTTPException, Request
+from pydantic import ValidationError
 
-from gatezero.challenges import EpochChallenge, generate_epoch_challenge
+from gatezero.challenges import EpochChallenge
 from gatezero.circuit import XAGCircuit
-from gatezero.incentive import EpochReport, MinerSubmission, compute_solution_commit, score_epoch
+from gatezero.incentive import MinerSubmission, compute_solution_commit
 from gatezero.protocol import (
     ChallengePayload,
     CommitRequest,
@@ -34,6 +38,10 @@ from gatezero.solvers import (
     HybridPortfolioMiner,
     NonEquivCheaterMiner,
 )
+
+MAX_BODY_BYTES = 1_048_576  # 1 MiB cap on incoming/outgoing XAG payloads
+MAX_RESP_BYTES = 1_048_576
+MAX_CACHE_PER_CALLER = 16
 
 SOLVER_REGISTRY: dict[str, type[BaseMinerSolver]] = {
     "hybrid": HybridPortfolioMiner,
@@ -51,6 +59,25 @@ class _CachedSolution:
     circuit: XAGCircuit
 
 
+async def _read_bounded_body(request: Request, max_bytes: int = MAX_BODY_BYTES) -> bytes:
+    """Stream-read request body with a hard memory cap before auth or JSON parsing."""
+    cl = request.headers.get("content-length")
+    if cl is not None:
+        try:
+            if int(cl) > max_bytes:
+                raise HTTPException(status_code=413, detail=f"payload exceeds {max_bytes} bytes")
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail=f"payload exceeds {max_bytes} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def create_miner_app(
     miner_hotkey_ss58: str,
     solver: BaseMinerSolver,
@@ -58,15 +85,17 @@ def create_miner_app(
     allowed_validator_hotkeys: set[str] | None = None,
     expected_crypto_type: int = bt.CRYPTO_SR25519,
     max_cache: int = 64,
+    max_concurrent_solves: int = 2,
 ) -> FastAPI:
     """Build a Bittensor v11 authenticated FastAPI application for a GateZero miner."""
     app = FastAPI(title="GateZero Miner (Bittensor v11)", version="0.2.0")
     nonce_store = bt.http_auth.InMemoryNonceStore(retention=120.0)
-    cache: dict[str, _CachedSolution] = {}
-    cache_order: list[str] = []
+    # Keyed by (caller_hotkey, challenge_id) so one caller cannot poison or evict another
+    cache: OrderedDict[tuple[str, str], _CachedSolution] = OrderedDict()
+    solve_sem = asyncio.Semaphore(max(1, max_concurrent_solves))
 
     async def _verify_request(request: Request, path: str) -> tuple[bytes, bt.http_auth.Caller]:
-        body = await request.body()
+        body = await _read_bounded_body(request, MAX_BODY_BYTES)
         try:
             caller = bt.http_auth.verify(
                 request.headers,
@@ -98,29 +127,37 @@ def create_miner_app(
 
     @app.post("/v1/commit", response_model=CommitResponse)
     async def handle_commit(request: Request) -> CommitResponse:
-        body, _caller = await _verify_request(request, "/v1/commit")
-        req = CommitRequest.model_validate_json(body)
+        body, caller = await _verify_request(request, "/v1/commit")
+        try:
+            req = CommitRequest.model_validate_json(body)
+        except (ValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"invalid commit request: {exc}") from exc
         ch = req.challenge
+        ckey = (caller.hotkey_ss58, ch.challenge_id)
 
-        # Solve synchronously (or reuse if validator retries same challenge_id)
-        if ch.challenge_id not in cache:
-            sol_circuit = solver.solve(ch.reference_circuit)
+        if ckey not in cache:
+            async with solve_sem:
+                sol_circuit = await asyncio.to_thread(solver.solve, ch.reference_circuit)
             nonce = secrets.token_hex(16)
             commit_hash = compute_solution_commit(
                 miner_hotkey_ss58, ch.challenge_id, nonce, sol_circuit
             )
-            cache[ch.challenge_id] = _CachedSolution(
+            cache[ckey] = _CachedSolution(
                 challenge_id=ch.challenge_id,
                 nonce=nonce,
                 commit_hash=commit_hash,
                 circuit=sol_circuit,
             )
-            cache_order.append(ch.challenge_id)
-            while len(cache_order) > max_cache:
-                evict = cache_order.pop(0)
-                cache.pop(evict, None)
+            # Enforce per-caller cap first, then global cap
+            caller_keys = [k for k in cache.keys() if k[0] == caller.hotkey_ss58]
+            while len(caller_keys) > MAX_CACHE_PER_CALLER:
+                cache.pop(caller_keys.pop(0), None)
+            while len(cache) > max_cache:
+                cache.popitem(last=False)
+        else:
+            cache.move_to_end(ckey)
 
-        entry = cache[ch.challenge_id]
+        entry = cache[ckey]
         return CommitResponse(
             challenge_id=ch.challenge_id,
             miner_hotkey=miner_hotkey_ss58,
@@ -130,9 +167,12 @@ def create_miner_app(
 
     @app.post("/v1/reveal", response_model=RevealResponse)
     async def handle_reveal(request: Request) -> RevealResponse:
-        body, _caller = await _verify_request(request, "/v1/reveal")
-        req = RevealRequest.model_validate_json(body)
-        entry = cache.get(req.challenge_id)
+        body, caller = await _verify_request(request, "/v1/reveal")
+        try:
+            req = RevealRequest.model_validate_json(body)
+        except (ValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"invalid reveal request: {exc}") from exc
+        entry = cache.get((caller.hotkey_ss58, req.challenge_id))
         if entry is None:
             raise HTTPException(status_code=404, detail=f"unknown challenge_id {req.challenge_id}")
         return RevealResponse(
@@ -163,6 +203,24 @@ class MinerEndpoint:
     uid: int
     hotkey: str
     base_url: str
+
+
+def _is_safe_public_axon(ip_str: str, port_str: str) -> tuple[bool, str]:
+    """Reject loopback, RFC1918, link-local/IMDS, multicast, and out-of-range ports on ServeAxon."""
+    if not port_str.isdigit():
+        return False, ""
+    port = int(port_str)
+    if port < 1 or port > 65535:
+        return False, ""
+    cleaned = ip_str.strip().strip("[]")
+    try:
+        ip_obj = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False, ""
+    if not ip_obj.is_global:
+        return False, ""
+    host = f"[{ip_obj}]" if ip_obj.version == 6 else str(ip_obj)
+    return True, f"http://{host}:{port}"
 
 
 def parse_local_endpoints(spec: str) -> dict[int, str]:
@@ -209,9 +267,17 @@ def discover_miner_endpoints(
             continue
         if n.axon and ":" in n.axon:
             ip, port_s = n.axon.rsplit(":", 1)
-            if ip not in ("0.0.0.0", "") and port_s.isdigit() and int(port_s) > 0:
-                endpoints.append(MinerEndpoint(uid=n.uid, hotkey=n.hotkey, base_url=f"http://{ip}:{port_s}"))
+            ok, url = _is_safe_public_axon(ip, port_s)
+            if ok:
+                endpoints.append(MinerEndpoint(uid=n.uid, hotkey=n.hotkey, base_url=url))
     return binfo.number, binfo.hash, endpoints
+
+
+async def _read_bounded_response(resp: aiohttp.ClientResponse, max_bytes: int = MAX_RESP_BYTES) -> bytes:
+    data = await resp.content.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"response body exceeded {max_bytes} bytes")
+    return data
 
 
 async def query_miners_commit_reveal(
@@ -238,11 +304,13 @@ async def query_miners_commit_reveal(
 
     miner_list = list(miners)
     commits: dict[int, tuple[int, CommitResponse]] = {}
-    commit_seq = 0
+    commit_errors: dict[int, str] = {}
 
     async with aiohttp.ClientSession() as session:
-        # Phase 1: Concurrent signed commits
-        async def _send_commit(ep: MinerEndpoint) -> tuple[MinerEndpoint, CommitResponse | None, str | None]:
+        # Phase 1: Concurrent signed commits, timestamped on actual response receipt
+        async def _send_commit(
+            ep: MinerEndpoint,
+        ) -> tuple[MinerEndpoint, int, CommitResponse | None, str | None]:
             hdrs = bt.http_auth.sign(
                 validator_wallet,
                 method="POST",
@@ -256,20 +324,37 @@ async def query_miners_commit_reveal(
                     f"{ep.base_url}/v1/commit",
                     data=commit_body,
                     headers=hdrs,
+                    allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=commit_timeout_s),
                 ) as resp:
                     if resp.status != 200:
-                        return ep, None, f"commit HTTP {resp.status}"
-                    data = await resp.text()
-                    return ep, CommitResponse.model_validate_json(data), None
+                        return ep, time.monotonic_ns(), None, f"commit HTTP {resp.status}"
+                    raw = await _read_bounded_response(resp)
+                    recv_ns = time.monotonic_ns()
+                    cres = CommitResponse.model_validate_json(raw)
+                    if cres.miner_hotkey != ep.hotkey:
+                        return ep, recv_ns, None, "commit miner_hotkey mismatch"
+                    if cres.challenge_id != challenge.challenge_id:
+                        return ep, recv_ns, None, "commit challenge_id mismatch"
+                    return ep, recv_ns, cres, None
             except Exception as exc:
-                return ep, None, f"commit error: {exc}"
+                return ep, time.monotonic_ns(), None, f"commit error: {exc}"
 
         commit_results = await asyncio.gather(*(_send_commit(m) for m in miner_list))
-        for ep, cres, _err in commit_results:
-            if cres is not None and cres.miner_hotkey == ep.hotkey:
-                commit_seq += 1
-                commits[ep.uid] = (commit_seq, cres)
+        landed: list[tuple[int, str, MinerEndpoint, CommitResponse]] = []
+        for ep, recv_ns, cres, err in commit_results:
+            if cres is not None:
+                tb = hashlib.blake2b(
+                    f"{challenge.seed_hex}|{ep.hotkey}".encode("utf-8"), digest_size=8
+                ).hexdigest()
+                landed.append((recv_ns, tb, ep, cres))
+            elif err:
+                commit_errors[ep.uid] = err
+
+        # Assign commit_order strictly by actual receipt time (seeded hash tie-break)
+        landed.sort(key=lambda item: (item[0], item[1]))
+        for order_idx, (_ns, _tb, ep, cres) in enumerate(landed, start=1):
+            commits[ep.uid] = (order_idx, cres)
 
         # Phase 2: Reveal only from miners that landed a valid commit in Phase 1
         async def _send_reveal(ep: MinerEndpoint) -> MinerSubmission:
@@ -282,7 +367,7 @@ async def query_miners_commit_reveal(
                     commit_order=999_999,
                     nonce="",
                     circuit=None,
-                    schema_error="no valid commit received in phase 1",
+                    schema_error=commit_errors.get(ep.uid, "no valid commit received in phase 1"),
                 )
             order, cres = commits[ep.uid]
             hdrs = bt.http_auth.sign(
@@ -298,6 +383,7 @@ async def query_miners_commit_reveal(
                     f"{ep.base_url}/v1/reveal",
                     data=reveal_body,
                     headers=hdrs,
+                    allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=reveal_timeout_s),
                 ) as resp:
                     if resp.status != 200:
@@ -311,8 +397,19 @@ async def query_miners_commit_reveal(
                             circuit=None,
                             schema_error=f"reveal HTTP {resp.status}",
                         )
-                    raw = await resp.text()
+                    raw = await _read_bounded_response(resp)
                     rres = RevealResponse.model_validate_json(raw)
+                    if rres.challenge_id != challenge.challenge_id or rres.miner_hotkey != ep.hotkey:
+                        return MinerSubmission(
+                            uid=ep.uid,
+                            hotkey=ep.hotkey,
+                            solver_name=cres.solver_name,
+                            commit_hash=cres.commit_hash,
+                            commit_order=order,
+                            nonce="",
+                            circuit=None,
+                            schema_error="reveal challenge_id or miner_hotkey mismatch",
+                        )
                     return MinerSubmission(
                         uid=ep.uid,
                         hotkey=ep.hotkey,

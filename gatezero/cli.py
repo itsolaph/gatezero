@@ -63,9 +63,8 @@ def cmd_demo(args: argparse.Namespace) -> int:
     )
 
     for e in range(epochs):
-        fam = ALL_FAMILIES[e % len(ALL_FAMILIES)]
         block_hash = f"0x{e:08x}a7c4b9e1f0039d22"
-        ch = generate_epoch_challenge(netuid=args.netuid, epoch=e, block_hash=block_hash, family=fam)
+        ch = generate_epoch_challenge(netuid=args.netuid, epoch=e, block_hash=block_hash)
 
         subs: list[MinerSubmission] = []
         best_honest_circ = ch.baseline_circuit
@@ -243,15 +242,20 @@ def cmd_validator(args: argparse.Namespace) -> int:
         console.print(table)
 
         w_res = None
+        w_err: str | None = None
         if not args.dry_run and any(w > 0 for w in rep.weights_by_uid.values()):
-            w_res = submit_weights_onchain(
-                sub,
-                wallet,
-                args.netuid,
-                rep.weights_by_uid,
-                use_commit_reveal=not args.no_commit_reveal,
-            )
-            console.print(f"[bold green]On-chain weights result:[/bold green] {w_res}")
+            try:
+                w_res = submit_weights_onchain(
+                    sub,
+                    wallet,
+                    args.netuid,
+                    rep.weights_by_uid,
+                    use_commit_reveal=not args.no_commit_reveal,
+                )
+                console.print(f"[bold green]On-chain weights result:[/bold green] {w_res}")
+            except Exception as exc:
+                w_err = f"{type(exc).__name__}: {exc}"
+                console.print(f"[bold red]On-chain weights failed (logged to receipt):[/bold red] {w_err}")
         else:
             console.print(f"[yellow]Dry-run / zero weights:[/yellow] {rep.weights_by_uid}")
 
@@ -287,7 +291,7 @@ def cmd_validator(args: argparse.Namespace) -> int:
                         "message": w_res.message,
                     }
                     if w_res is not None
-                    else None
+                    else ({"success": False, "error": w_err} if w_err else None)
                 ),
             }
         )

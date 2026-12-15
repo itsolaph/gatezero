@@ -217,50 +217,111 @@ def evaluate_metrics(circuit: XAGCircuit) -> CircuitMetrics:
 
 def structural_hash(circuit: XAGCircuit) -> str:
     """Canonical structural fingerprint invariant to wire relabeling, dead gates, operand swaps,
-    and arbitrary chains of XOR negation pushing.
+    arbitrary XOR re-association/cancellation (`(y ^ x) ^ x`), and complementary AND polarities
+    (`AND(a, !b) ^ a == AND(a, b)`).
 
-    Defeats trivial Sybil miners that copy a top miner's circuit and obfuscate gate order,
-    commutative operands, XOR polarities, or dead gates. First normalizes via deterministic
-    strash + inversion-pushing + dead-gate pruning, then computes bottom-up Merkle labels.
+    Defeats syntactic and XOR-cone/AND-polarity Sybil obfuscation without claiming universal
+    NP-hard semantic equivalence. Uses bitset-backed GF(2) linear-cone flattening + positive-polarity
+    AND canonicalization, then hashes canonical output forms via blake2b.
     """
-    # Normalize first using strash + XOR negation pushing + identity folding + dead-gate pruning
     n_in = circuit.num_inputs
-    b = XAGBuilder(num_inputs=n_in, strash=True)
-    wmap: list[int] = [0] + [b.inp(i) for i in range(n_in)]
-
-    def _m(lit: int) -> int:
-        v = wmap[lit_wire(lit)]
-        return (v ^ 1) if lit_is_neg(lit) else v
-
-    for g in circuit.gates:
-        ma, mb = _m(g.a), _m(g.b)
-        wmap.append(b.and2(ma, mb) if g.op == "AND" else b.xor2(ma, mb))
-    norm = b.build([_m(o) for o in circuit.outputs], prune=True)
 
     def _h(tag: str) -> str:
         return hashlib.blake2b(tag.encode("ascii"), digest_size=16).hexdigest()
 
-    pos_label: list[str] = [_h("CONST0")]
-    neg_label: list[str] = [_h("CONST1")]
+    # Map each unique positive atomic term (IN:i or canonical positive AND) to a compact bit index
+    bit_to_label: list[str] = []
+    label_to_bit: dict[str, int] = {}
+
+    def intern_atom(lbl: str) -> int:
+        idx = label_to_bit.get(lbl)
+        if idx is None:
+            idx = len(bit_to_label)
+            label_to_bit[lbl] = idx
+            bit_to_label.append(lbl)
+        return idx
+
+    lin_label_cache: dict[int, str] = {}
+
+    def mask_to_label(mask: int) -> str:
+        cached = lin_label_cache.get(mask)
+        if cached is not None:
+            return cached
+        # Single bit fast path
+        if mask & (mask - 1) == 0:
+            lbl = bit_to_label[mask.bit_length() - 1]
+            lin_label_cache[mask] = lbl
+            return lbl
+        labels: list[str] = []
+        m = mask
+        while m:
+            lsb = m & -m
+            labels.append(bit_to_label[lsb.bit_length() - 1])
+            m ^= lsb
+        labels.sort()
+        lbl = _h("LIN:" + "|".join(labels))
+        lin_label_cache[mask] = lbl
+        return lbl
+
+    # Each wire is represented as (const_bit, positive_atom_bitset)
+    wire_const: list[int] = [0]
+    wire_mask: list[int] = [0]
     for i in range(n_in):
-        pos_label.append(_h(f"IN:{i}:0"))
-        neg_label.append(_h(f"IN:{i}:1"))
+        b_idx = intern_atom(_h(f"IN:{i}"))
+        wire_const.append(0)
+        wire_mask.append(1 << b_idx)
 
-    def lit_lbl(lit: int) -> str:
+    def lit_form(lit: int) -> tuple[int, int]:
         w = lit_wire(lit)
-        return neg_label[w] if lit_is_neg(lit) else pos_label[w]
+        return wire_const[w] ^ (lit & 1), wire_mask[w]
 
-    for gate in norm.gates:
-        la = lit_lbl(gate.a)
-        lb = lit_lbl(gate.b)
-        pair = (la, lb) if la <= lb else (lb, la)
-        p = _h(f"{gate.op}:{pair[0]}:{pair[1]}")
-        pos_label.append(p)
-        neg_label.append(_h(f"NOT:{p}"))
+    for gate in circuit.gates:
+        ca, ma = lit_form(gate.a)
+        cb, mb = lit_form(gate.b)
+        if gate.op == "XOR":
+            wire_const.append(ca ^ cb)
+            wire_mask.append(ma ^ mb)
+        else:
+            if ma == 0:
+                if ca == 0:
+                    wire_const.append(0)
+                    wire_mask.append(0)
+                else:
+                    wire_const.append(cb)
+                    wire_mask.append(mb)
+            elif mb == 0:
+                if cb == 0:
+                    wire_const.append(0)
+                    wire_mask.append(0)
+                else:
+                    wire_const.append(ca)
+                    wire_mask.append(ma)
+            elif ma == mb:
+                # (s ^ ca) & (s ^ cb) == (1 ^ ca ^ cb) * s ^ (ca & cb)
+                wire_const.append(ca & cb)
+                wire_mask.append(ma if (1 ^ ca ^ cb) else 0)
+            else:
+                # Canonicalize polarity: (ma ^ ca) & (mb ^ cb) == (ma & mb) ^ (cb*ma) ^ (ca*mb) ^ (ca&cb)
+                la = mask_to_label(ma)
+                lb = mask_to_label(mb)
+                pair = (la, lb) if la <= lb else (lb, la)
+                p_bit = intern_atom(_h(f"AND:{pair[0]}:{pair[1]}"))
+                res_mask = 1 << p_bit
+                if cb:
+                    res_mask ^= ma
+                if ca:
+                    res_mask ^= mb
+                wire_const.append(ca & cb)
+                wire_mask.append(res_mask)
 
-    out_labels = [lit_lbl(olit) for olit in norm.outputs]
+    out_labels: list[str] = []
+    for olit in circuit.outputs:
+        co, mo = lit_form(olit)
+        body = "ZERO" if mo == 0 else mask_to_label(mo)
+        out_labels.append(_h(f"OUT:{co}:{body}"))
+
     return hashlib.blake2b(
-        f"XAG:{n_in}:".encode("ascii") + "|".join(out_labels).encode("ascii"),
+        f"XAG2:{n_in}:".encode("ascii") + "|".join(out_labels).encode("ascii"),
         digest_size=20,
     ).hexdigest()
 

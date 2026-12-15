@@ -6,10 +6,10 @@ Honest Miners (genuinely distinct algorithms, all produce formally CEC-equivalen
   2. DistributiveFactorMiner : Applies algebraic GF(2) distributive factoring over XOR sums of
                             AND products: (a & b) ^ (a & c) -> a & (b ^ c), directly slashing
                             AND_count in GF(2^m) multipliers and ANF S-boxes, plus balanced trees.
-  3. HybridResynthMiner   : Full portfolio combining prefix-tree comparator resynthesis / exact
+  3. HybridPortfolioMiner : Full portfolio combining prefix-tree comparator resynthesis / exact
                             low-degree ANF factoring + distributive factoring + 3/4-input cone
-                            depth-minimal resynthesis + iterative depth-critical rewrite passes
-                            with CaDiCaL self-check!
+                            depth-minimal resynthesis + recursive bilinear Karatsuba with
+                            CaDiCaL self-check!
 
 Adversarial Miners (for live verification that the incentive mechanism zeroes every attack):
   - NonEquivCheaterMiner  : Submits a tiny depth-0 fake circuit -> caught by CaDiCaL CEC.
@@ -81,8 +81,7 @@ def pass_balance_and_xor(circuit: XAGCircuit) -> XAGCircuit:
             d1, l1 = items.pop(0)
             d2, l2 = items.pop(0)
             merged = b.and2(l1, l2)
-            md = max(d1, d2) + (1 if merged >= 2 * (n_in + 1) and merged not in (l1, l2) else 0)
-            # Recompute exact depth if strash reused an existing node
+            # Record depth if newly created node
             if (merged & ~1) not in built_depth:
                 built_depth[merged & ~1] = max(d1, d2) + 1
             items.append((w_depth(merged), merged))
@@ -140,7 +139,13 @@ def pass_balance_and_xor(circuit: XAGCircuit) -> XAGCircuit:
             reduced = [t for t, c in sorted(cnt.items()) if c]
             if const_flip:
                 reduced.append(1)
+            prev_n = len(b.gates)
             out_lit = b.xor_many(reduced)
+            # Record depths for any newly minted intermediate XOR nodes in topological order
+            for new_idx in range(prev_n, len(b.gates)):
+                ng = b.gates[new_idx]
+                nw_lit = 2 * (n_in + 1 + new_idx)
+                built_depth[nw_lit] = max(w_depth(ng.a), w_depth(ng.b))
             if (out_lit & ~1) not in built_depth:
                 built_depth[out_lit & ~1] = max((w_depth(t) for t in reduced if t > 1), default=0)
             wire_new.append(out_lit)
@@ -193,10 +198,7 @@ def pass_distributive_factoring(circuit: XAGCircuit) -> XAGCircuit:
         rebuilt_wire[i + 1] = b.inp(i)
 
     def remap_old_lit(lit: int) -> int:
-        w = lit_wire(lit)
-        if w not in rebuilt_wire:
-            _rebuild_wire(w)
-        v = rebuilt_wire[w]
+        v = rebuilt_wire[lit_wire(lit)]
         return (v ^ 1) if lit_is_neg(lit) else v
 
     def factor_xor_sum(const_bit: int, term_lits: frozenset[int]) -> int:
@@ -260,12 +262,10 @@ def pass_distributive_factoring(circuit: XAGCircuit) -> XAGCircuit:
 
         return b.xor_many(factored_terms)
 
-    def _rebuild_wire(w: int) -> None:
-        if w in rebuilt_wire:
-            return
-        g = gates[w - n_in - 1]
+    # Iterative topological forward pass (eliminates RecursionError on deep MAX_GATES=4096 chains)
+    for g_idx, g in enumerate(gates):
+        w = n_in + 1 + g_idx
         if g.op == "AND":
-            # Ensure operands (which may themselves be large XOR sums) are factored first!
             ra = remap_old_lit(g.a)
             rb = remap_old_lit(g.b)
             rebuilt_wire[w] = b.and2(ra, rb)
@@ -372,14 +372,11 @@ def _detect_and_rewrite_prefix_chain(circuit: XAGCircuit) -> XAGCircuit:
         wire_map[i + 1] = b.inp(i)
 
     def remap(lit: int) -> int:
-        w = lit_wire(lit)
-        if w not in wire_map:
-            build_w(w)
-        v = wire_map[w]
+        v = wire_map[lit_wire(lit)]
         return (v ^ 1) if lit_is_neg(lit) else v
 
     def compose_prefix(items: list[tuple[int, int]]) -> tuple[int, int]:
-        """Balanced binary tree composition of affine carry steps (g, p)."""
+        """Balanced binary-midpoint composition of affine carry steps (depth <= ceil(log2(4096)) = 12)."""
         if len(items) == 1:
             return items[0]
         mid = len(items) // 2
@@ -389,18 +386,16 @@ def _detect_and_rewrite_prefix_chain(circuit: XAGCircuit) -> XAGCircuit:
         p_new = b.and2(p_hi, p_lo)
         return g_new, p_new
 
-    # Only replace maximal chains (highest wire in each chain)
-    def build_w(w: int) -> None:
-        if w in wire_map:
-            return
+    # Iterative forward topological pass
+    for g_idx, g in enumerate(gates):
+        w = n_in + 1 + g_idx
         if w in chains:
             mapped_steps = [(remap(g_l), remap(p_l)) for g_l, p_l in chains[w]]
             g_res, _ = compose_prefix(mapped_steps)
             wire_map[w] = g_res
-            return
-        g = gates[w - n_in - 1]
-        ma, mb = remap(g.a), remap(g.b)
-        wire_map[w] = b.and2(ma, mb) if g.op == "AND" else b.xor2(ma, mb)
+        else:
+            ma, mb = remap(g.a), remap(g.b)
+            wire_map[w] = b.and2(ma, mb) if g.op == "AND" else b.xor2(ma, mb)
 
     new_outs = [remap(o) for o in base.outputs]
     cand = b.build(new_outs, prune=True)
@@ -602,38 +597,45 @@ def pass_cone_resynthesis(circuit: XAGCircuit) -> XAGCircuit:
                     if (v >> pos) & 1:
                         w_bits |= 1 << v
                 words[inp_idx] = w_bits
-            # Evaluate sub-circuit up to wire w
-            sub_c = XAGCircuit(num_inputs=n_in, gates=gates[: g_idx + 1], outputs=[2 * w])
-            tt = simulate_word64(sub_c, words, mask=(1 << (1 << k)) - 1)[0]
+            # Evaluate sub-DAG directly up to g_idx without re-validating XAGCircuit
+            mask = (1 << (1 << k)) - 1
+            sim_wires = [0] * (n_in + 1 + g_idx + 1)
+            for inp_idx in sup_list:
+                sim_wires[inp_idx + 1] = words[inp_idx]
+            for s_idx in range(g_idx + 1):
+                sg = gates[s_idx]
+                va = sim_wires[lit_wire(sg.a)]
+                if sg.a & 1:
+                    va = (~va) & mask
+                vb = sim_wires[lit_wire(sg.b)]
+                if sg.b & 1:
+                    vb = (~vb) & mask
+                sim_wires[n_in + 1 + s_idx] = (va & vb) if sg.op == "AND" else (va ^ vb)
+            tt = sim_wires[w]
             resynth_targets[w] = (sup_list, tt)
 
     if not resynth_targets:
         return base
 
-    # Rebuild circuit replacing target cones with exact depth<=2 resynthesis
+    # Rebuild circuit iteratively replacing target cones with exact depth<=2 resynthesis
     b = XAGBuilder(num_inputs=n_in, strash=True)
     wire_map: dict[int, int] = {0: 0}
     for i in range(n_in):
         wire_map[i + 1] = b.inp(i)
 
     def remap(lit: int) -> int:
-        w = lit_wire(lit)
-        if w not in wire_map:
-            build_w(w)
-        v = wire_map[w]
+        v = wire_map[lit_wire(lit)]
         return (v ^ 1) if lit_is_neg(lit) else v
 
-    def build_w(w: int) -> None:
-        if w in wire_map:
-            return
+    for g_idx, g in enumerate(gates):
+        w = n_in + 1 + g_idx
         if w in resynth_targets:
             sup_list, tt = resynth_targets[w]
             in_lits = [b.inp(i) for i in sup_list]
             wire_map[w] = _synthesize_anf_factored_4var(b, in_lits, tt)
-            return
-        g = gates[w - n_in - 1]
-        ma, mb = remap(g.a), remap(g.b)
-        wire_map[w] = b.and2(ma, mb) if g.op == "AND" else b.xor2(ma, mb)
+        else:
+            ma, mb = remap(g.a), remap(g.b)
+            wire_map[w] = b.and2(ma, mb) if g.op == "AND" else b.xor2(ma, mb)
 
     new_outs = [remap(o) for o in base.outputs]
     cand = b.build(new_outs, prune=True)
@@ -714,21 +716,30 @@ def pass_affine_cut_resynthesis(circuit: XAGCircuit) -> XAGCircuit:
                         bits |= 1 << v
                 vals[cw] = bits
 
-            def eval_wire(tw: int) -> int:
+            # Iterative post-order evaluation over the sub-DAG above cut_wires
+            stack: list[tuple[int, bool]] = [(w, False)]
+            while stack:
+                tw, expanded = stack.pop()
                 if tw in vals:
-                    return vals[tw]
+                    continue
                 gg = gates[tw - n_in - 1]
-                va = eval_wire(lit_wire(gg.a))
-                if lit_is_neg(gg.a):
-                    va = (~va) & mask
-                vb = eval_wire(lit_wire(gg.b))
-                if lit_is_neg(gg.b):
-                    vb = (~vb) & mask
-                res = (va & vb) if gg.op == "AND" else (va ^ vb)
-                vals[tw] = res
-                return res
+                wa, wb = lit_wire(gg.a), lit_wire(gg.b)
+                if not expanded:
+                    stack.append((tw, True))
+                    if wb not in vals:
+                        stack.append((wb, False))
+                    if wa not in vals:
+                        stack.append((wa, False))
+                else:
+                    va = vals[wa]
+                    if lit_is_neg(gg.a):
+                        va = (~va) & mask
+                    vb = vals[wb]
+                    if lit_is_neg(gg.b):
+                        vb = (~vb) & mask
+                    vals[tw] = (va & vb) if gg.op == "AND" else (va ^ vb)
 
-            tt = eval_wire(w)
+            tt = vals[w]
             cut_targets[w] = (cut_wires, tt)
 
     if not cut_targets:
@@ -740,23 +751,18 @@ def pass_affine_cut_resynthesis(circuit: XAGCircuit) -> XAGCircuit:
         wire_map[i + 1] = b.inp(i)
 
     def remap(lit: int) -> int:
-        w = lit_wire(lit)
-        if w not in wire_map:
-            build_w(w)
-        v = wire_map[w]
+        v = wire_map[lit_wire(lit)]
         return (v ^ 1) if lit_is_neg(lit) else v
 
-    def build_w(w: int) -> None:
-        if w in wire_map:
-            return
+    for g_idx, g in enumerate(gates):
+        w = n_in + 1 + g_idx
         if w in cut_targets:
             cut_wires, tt = cut_targets[w]
             leaf_lits = [remap(2 * cw) for cw in cut_wires]
             wire_map[w] = _synthesize_anf_factored_4var(b, leaf_lits, tt)
-            return
-        g = gates[w - n_in - 1]
-        ma, mb = remap(g.a), remap(g.b)
-        wire_map[w] = b.and2(ma, mb) if g.op == "AND" else b.xor2(ma, mb)
+        else:
+            ma, mb = remap(g.a), remap(g.b)
+            wire_map[w] = b.and2(ma, mb) if g.op == "AND" else b.xor2(ma, mb)
 
     new_outs = [remap(o) for o in base.outputs]
     cand = b.build(new_outs, prune=True)
@@ -912,9 +918,14 @@ def pass_karatsuba_bilinear(circuit: XAGCircuit, *, recursive_level2: bool = Fal
         chosen_v: list[int] = []
         used_v: set[int] = set()
         solution_v: list[int] | None = None
+        bt_steps = 0
+        max_bt_steps = 10_000
 
         def _backtrack(idx: int) -> bool:
-            nonlocal solution_v
+            nonlocal solution_v, bt_steps
+            bt_steps += 1
+            if bt_steps > max_bt_steps:
+                return False
             if idx == m:
                 solution_v = list(chosen_v)
                 return True
@@ -1043,10 +1054,7 @@ def pass_karatsuba_bilinear(circuit: XAGCircuit, *, recursive_level2: bool = Fal
         wire_map[i + 1] = b.inp(i)
 
     def remap(lit: int) -> int:
-        w = lit_wire(lit)
-        if w not in wire_map:
-            build_w(w)
-        v = wire_map[w]
+        v = wire_map[lit_wire(lit)]
         return (v ^ 1) if lit_is_neg(lit) else v
 
     # Pre-build depth-0 linear wires first so Karatsuba ANDs can reference them directly
@@ -1106,15 +1114,17 @@ def pass_karatsuba_bilinear(circuit: XAGCircuit, *, recursive_level2: bool = Fal
 
         return b.xor_many(terms)
 
-    def build_w(w: int) -> None:
+    # Iterative forward pass: all depth-0 wires are built above, depth-1 ANDs before sinks,
+    # and topological gate order guarantees every operand wire is already in wire_map.
+    for g_idx, g in enumerate(gates):
+        w = n_in + 1 + g_idx
         if w in wire_map:
-            return
+            continue
         if w in sink_wires:
             wire_map[w] = build_sink(w)
-            return
-        g = gates[w - n_in - 1]
-        ma, mb = remap(g.a), remap(g.b)
-        wire_map[w] = b.and2(ma, mb) if g.op == "AND" else b.xor2(ma, mb)
+        else:
+            ma, mb = remap(g.a), remap(g.b)
+            wire_map[w] = b.and2(ma, mb) if g.op == "AND" else b.xor2(ma, mb)
 
     new_outs = [remap(o) for o in base.outputs]
     cand = b.build(new_outs, prune=True)

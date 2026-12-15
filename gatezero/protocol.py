@@ -8,13 +8,13 @@ from gatezero.circuit import XAGCircuit
 
 
 class ChallengePayload(BaseModel):
-    challenge_id: str
-    epoch: int
-    netuid: int
-    family: str
-    seed_hex: str
-    baseline_and_depth: int
-    baseline_and_count: int
+    challenge_id: str = Field(min_length=1, max_length=128)
+    epoch: int = Field(ge=0)
+    netuid: int = Field(ge=0)
+    family: str = Field(min_length=1, max_length=64)
+    seed_hex: str = Field(min_length=1, max_length=128)
+    baseline_and_depth: int = Field(ge=0)
+    baseline_and_count: int = Field(ge=0)
     reference_circuit: XAGCircuit
 
 
@@ -23,21 +23,21 @@ class CommitRequest(BaseModel):
 
 
 class CommitResponse(BaseModel):
-    challenge_id: str
-    miner_hotkey: str
-    solver_name: str
-    commit_hash: str
+    challenge_id: str = Field(min_length=1, max_length=128)
+    miner_hotkey: str = Field(min_length=1, max_length=128)
+    solver_name: str = Field(min_length=1, max_length=64)
+    commit_hash: str = Field(min_length=1, max_length=128)
 
 
 class RevealRequest(BaseModel):
-    challenge_id: str
+    challenge_id: str = Field(min_length=1, max_length=128)
 
 
 class RevealResponse(BaseModel):
-    challenge_id: str
-    miner_hotkey: str
-    solver_name: str
-    nonce: str
+    challenge_id: str = Field(min_length=1, max_length=128)
+    miner_hotkey: str = Field(min_length=1, max_length=128)
+    solver_name: str = Field(min_length=1, max_length=64)
+    nonce: str = Field(min_length=1, max_length=128)
     circuit: XAGCircuit
 
 
@@ -45,6 +45,6 @@ class HealthResponse(BaseModel):
     status: str = "ok"
     subnet: str = "gatezero"
     version: str = "0.2.0"
-    miner_hotkey: str
-    solver_name: str
+    miner_hotkey: str = Field(min_length=1, max_length=128)
+    solver_name: str = Field(min_length=1, max_length=64)
     cached_challenges: int = Field(ge=0)

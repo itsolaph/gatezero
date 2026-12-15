@@ -132,6 +132,8 @@ def check_equivalence(
       - BUDGET_EXCEEDED: deterministic conflict limit reached (validator rejects deterministically).
     """
     t0 = time.perf_counter()
+    if conflict_budget < 1:
+        raise ValueError(f"conflict_budget must be >= 1, got {conflict_budget}")
 
     if ref.num_inputs != cand.num_inputs or len(ref.outputs) != len(cand.outputs):
         return CECResult(
