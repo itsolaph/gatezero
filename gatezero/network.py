@@ -60,7 +60,7 @@ def create_miner_app(
     max_cache: int = 64,
 ) -> FastAPI:
     """Build a Bittensor v11 authenticated FastAPI application for a GateZero miner."""
-    app = FastAPI(title="GateZero Miner (Bittensor v11)", version="0.1.0")
+    app = FastAPI(title="GateZero Miner (Bittensor v11)", version="0.2.0")
     nonce_store = bt.http_auth.InMemoryNonceStore(retention=120.0)
     cache: dict[str, _CachedSolution] = {}
     cache_order: list[str] = []

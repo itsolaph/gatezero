@@ -37,6 +37,27 @@ pytest -v
 gatezero demo --epochs 8 --html artifacts/gatezero_dashboard.html
 ```
 
+## Live Bittensor Testnet Deployment (`NetUID 724`)
+
+GateZero is live and verified on **Bittensor Testnet** (`subtensor` network `test`, **`NetUID 724`**, `state = STARTED`, `commit_reveal_weights_enabled = True`):
+
+| Step | On-Chain Extrinsic | Verified Result |
+| --- | --- | --- |
+| Subnet creation (`UID 0` validator) | `8662910-0007` | `RegisterSubnet` (`NetUID 724`) |
+| Subnet activation | `8662925-0006` | `StartCall` (`SubnetLifecycleState.STARTED`) |
+| On-chain identity | `8662928-0006` | `SetSubnetIdentity` (`GateZero`) |
+| Registration burn tuning | `8662934-0007` | `SetHyperparameter(burn_half_life=10)` |
+| Miner UID registrations (`UID 1..3`) | `8662982-0008`, `8662988-0008`, `8662994-0008` | `BurnedRegister` (`AlgebraicTree`, `DistributiveFactor`, `HybridPortfolio`) |
+| Live validator round (`CommitWeights`) | `8663013-0007` | `SubtensorModule.TimelockedWeightsCommitted` (`reveal_round = 34833346`, block hash `0x4eb3057f...92f15b`) |
+
+In live Testnet round `gz-n724-e86630-sbox-636dcfbf` (block `8663012`, `sbox_nonlinear`, baseline `AND_depth=3, AND=20`): `UID 1` scored `0.0000` (`NO_BASELINE_IMPROVEMENT`), `UID 2` scored `0.1285` (`3 / 18`, CaDiCaL `EQUIVALENT` in `3.20 ms`), and `UID 3` scored `0.8715` (`2 / 27`, CaDiCaL `EQUIVALENT` in `4.97 ms`), committed on-chain via DRAND timelocked `CommitWeights`.
+
+Verify the live Testnet metagraph read-only at any time:
+
+```bash
+gatezero testnet-status --network test --netuid 724
+```
+
 ## Bittensor v11 Native Networking & Testnet Deployment
 
 GateZero is built natively for **Bittensor v11** (which replaced legacy `Axon`/`Dendrite`/`Synapse` wrappers with standard HTTP services authenticated via `bittensor.http_auth` and advertised via `ServeAxon`):

@@ -44,7 +44,7 @@ class RevealResponse(BaseModel):
 class HealthResponse(BaseModel):
     status: str = "ok"
     subnet: str = "gatezero"
-    version: str = "0.1.0"
+    version: str = "0.2.0"
     miner_hotkey: str
     solver_name: str
     cached_challenges: int = Field(ge=0)
