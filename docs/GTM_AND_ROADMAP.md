@@ -15,7 +15,7 @@ Their dominant runtime bottleneck is **multiplicative depth (`AND_depth`)** and 
 
 GateZero is structurally native to **Bittensor v11 + Yuma Consensus / dTAO**, not a wrapper around a centralized API:
 
-1. **Extreme Verification-to-Search Asymmetry:** Finding an optimal low-depth XAG is $\Sigma_2^P$/NP-hard; miners benefit from arbitrary heterogeneous hardware (CPU SAT/e-graph search, simulated annealing, GPU MCTS, custom algebraic passes like recursive Karatsuba). Yet verifying exact functional equivalence across all $2^n$ inputs via conflict-budgeted PySAT CaDiCaL 195 takes **0.9–154 ms on a single commodity CPU core**.
+1. **Extreme Verification-to-Search Asymmetry:** Finding an optimal low-depth XAG is $\Sigma_2^P$/NP-hard; miners benefit from arbitrary heterogeneous hardware (CPU SAT/e-graph search, simulated annealing, GPU MCTS, custom algebraic passes like recursive Karatsuba). Yet verifying exact functional equivalence across all $2^n$ inputs via conflict-budgeted PySAT CaDiCaL 195 takes **sub-second verification (0.8–290 ms across our 12-epoch benchmark, <5 ms on live NetUID 724 S-box rounds) on a single commodity CPU core**.
 2. **Permissionless Algorithmic Competition:** Unlike a static compiler written by one team, Bittensor emissions continuously reward any miner worldwide that discovers a better synthesis heuristic or domain-specific rewrite pass — automatically ratcheting the Pareto frontier across epochs.
 3. **Deterministic Consensus (`vtrust`):** Replacing wall-clock timeouts with CaDiCaL conflict budgets (`solve_limited`) guarantees every validator reaches bit-identical verdicts across heterogeneous VPS hardware, maximizing Yuma Consensus alignment.
 4. **Data-Only Security:** Validators never execute untrusted miner code — miners return canonical JSON XAG netlists verified mathematically, eliminating sandbox escape risk.
@@ -32,6 +32,6 @@ GateZero is structurally native to **Bittensor v11 + Yuma Consensus / dTAO**, no
 
 | Phase | Milestone | Concrete Deliverable |
 | --- | --- | --- |
-| **CP#2 (Dec 2026 — Live Now)** | Working Bittensor v11 Testnet Subnet | Live **`NetUID 724`** (`STARTED`), 4 registered UIDs (`1` validator + `3` distinct solvers), live `TimelockedWeightsCommitted` (`8663013-0007`), `14/14` pytest, 12-epoch benchmark across 4 FHE/MPC families including $GL(n,\mathbb{F}_2)$ affine masking. |
+| **CP#2 (Dec 2026 — Live Now)** | Working Bittensor v11 Testnet Subnet | Live **`NetUID 724`** (`STARTED`), 4 registered UIDs (`1` validator + `3` distinct solvers), live `TimelockedWeightsCommitted` (`8663013-0007`), `17/17` pytest, 12-epoch benchmark across 4 FHE/MPC families including uniform $GL(n,\mathbb{F}_2)$ affine masking. |
 | **Final Submission (Jan 2027)** | Production Testnet + External Miner Onboarding | Public miner SDK & Docker starter kit, `TFHE-rs` / `Concrete` XAG export bridge, expanded benchmark families (SHA-256/Keccak S-boxes, quantized neural activations), multi-validator Testnet `vtrust` telemetry. |
 | **Post-Hackathon / Bitstarter** | Mainnet Subnet Launch & FHE Compiler Pilots | Open benchmark PRs/comparisons with FHE/MPC compiler maintainers, paid circuit-optimization REST gateway for confidential DeFi/ML teams, and dTAO subnet registration. |
